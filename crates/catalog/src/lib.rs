@@ -8,7 +8,7 @@ use serde_json::Value;
 
 pub mod archive;
 
-pub use archive::{ChunkPlacement, ChunkRow, HashRow, JobRun, ObjectRow, Placement, SessionRow, SessionVolume, View, ROOT_PATH};
+pub use archive::{ChunkPlacement, ChunkRow, FolderSummary, HashRow, JobRun, ObjectRow, Placement, SessionRow, SessionVolume, View, ROOT_PATH};
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -21,6 +21,30 @@ pub enum Error {
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
+
+impl Error {
+    /// The query was stopped by a [`Deadline`].
+    pub fn interrupted(&self) -> bool {
+        matches!(self, Error::Sql(rusqlite::Error::SqliteFailure(e, _)) if e.code == rusqlite::ErrorCode::OperationInterrupted)
+    }
+}
+
+/// Stops whatever the connection is running once its time is up (see [`Catalog::deadline`]);
+/// dropping it before then lets queries run on. Waits for its timer when dropped, so a late
+/// interrupt never reaches a later query.
+pub struct Deadline {
+    cancel: Option<std::sync::mpsc::Sender<()>>,
+    timer: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for Deadline {
+    fn drop(&mut self) {
+        drop(self.cancel.take());
+        if let Some(t) = self.timer.take() {
+            let _ = t.join();
+        }
+    }
+}
 
 const MIGRATIONS: &[&str] = &[
     // v1: hardware, volumes, statistics, events
@@ -123,7 +147,24 @@ const MIGRATIONS: &[&str] = &[
     archive::MIGRATION_V8,
     // v9: block size of each labelled cartridge (appending needs it without reading the label)
     "ALTER TABLE volumes ADD COLUMN block_size INTEGER;",
+    // v10: places where the last inventory found a cartridge it could not name (no readable
+    // barcode, and no cartridge without one recorded there), to be named by hand
+    r#"
+    CREATE TABLE unnamed_cartridges (
+        library_id INTEGER NOT NULL REFERENCES libraries(id),
+        element INTEGER NOT NULL,
+        exception TEXT,
+        source INTEGER,
+        seen_at INTEGER NOT NULL,
+        PRIMARY KEY (library_id, element)
+    );
+    "#,
+    // v11: a smaller layout for hashes and placements
+    archive::MIGRATION_V11,
 ];
+
+/// The first schema version with the smaller layout: a catalog upgraded past it is compacted.
+const LEAN_VERSION: i64 = 11;
 
 pub fn now() -> i64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
@@ -219,6 +260,18 @@ pub struct VolumeRow {
     pub block_size: Option<i64>,
 }
 
+/// A place where the last inventory found a cartridge it could not name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnnamedRow {
+    pub library_id: i64,
+    pub element: i64,
+    /// The exception the library reported for the element, as "ASC/ASCQ" in hex.
+    pub exception: Option<String>,
+    /// The element the library says the cartridge was last moved from.
+    pub source: Option<i64>,
+    pub seen_at: i64,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct StatsRow {
     pub taken_at: i64,
@@ -299,6 +352,9 @@ fn volume_row(r: &Row) -> rusqlite::Result<VolumeRow> {
 const VOLUME_COLS: &str =
     "id, barcode, generation, kind, state, uuid, pool, library_id, element, capacity_mb, registered_at, updated_at, notes, labelled, block_size";
 
+/// Bytes of write-ahead log kept on disk once its contents are in the database.
+const WAL_KEEP: i64 = 64 << 20;
+
 impl Catalog {
     pub fn open(path: &Path) -> Result<Catalog> {
         if let Some(dir) = path.parent() {
@@ -306,7 +362,38 @@ impl Catalog {
         }
         let conn = Connection::open(path)?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
+        // The write-ahead log is reused from the start after each checkpoint but never
+        // shrinks by itself, so one large transaction (a cartridge's worth of files) would
+        // leave it at that size for good. Cut it back to this once it has been checkpointed.
+        conn.pragma_update(None, "journal_size_limit", WAL_KEEP)?;
         Self::init(conn)
+    }
+
+    /// Open an existing catalog for reading only (no migrations, no writes): for queries that
+    /// must not hold anything up, such as large listings in the web interface.
+    pub fn open_reader(path: &Path) -> Result<Catalog> {
+        use rusqlite::OpenFlags;
+        let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX | OpenFlags::SQLITE_OPEN_URI)?;
+        conn.busy_timeout(std::time::Duration::from_secs(5))?;
+        conn.pragma_update(None, "query_only", true)?;
+        Ok(Catalog { conn })
+    }
+
+    /// Stop what this connection runs once `budget` has passed (the query then fails with an
+    /// error whose [`Error::interrupted`] is true), unless the [`Deadline`] is dropped first.
+    pub fn deadline(&self, budget: std::time::Duration) -> Deadline {
+        let handle = self.conn.get_interrupt_handle();
+        let (cancel, rx) = std::sync::mpsc::channel::<()>();
+        // Once the time is up, interrupt again and again until dropped: an interrupt only
+        // stops the statement running at that moment, and a request may go on to others.
+        let timer = std::thread::spawn(move || {
+            let mut wait = budget;
+            while let Err(std::sync::mpsc::RecvTimeoutError::Timeout) = rx.recv_timeout(wait) {
+                handle.interrupt();
+                wait = std::time::Duration::from_millis(10);
+            }
+        });
+        Deadline { cancel: Some(cancel), timer: Some(timer) }
     }
 
     /// Open without WAL (a single self-contained file, e.g. an exported volume catalog).
@@ -322,11 +409,28 @@ impl Catalog {
         conn.pragma_update(None, "foreign_keys", "ON")?;
         conn.busy_timeout(std::time::Duration::from_secs(30))?;
         let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        // Only the live catalog (in WAL mode) is worth compacting; one copied off a cartridge
+        // is a temporary file.
+        let wal = conn.pragma_query_value(None, "journal_mode", |r| r.get::<_, String>(0))?.eq_ignore_ascii_case("wal");
+        let compact = wal && version > 0 && version < LEAN_VERSION;
+        if compact {
+            eprintln!("catalog: changing to a smaller layout (once; about a minute per GB of catalog)");
+        }
         for (i, sql) in MIGRATIONS.iter().enumerate().skip(version as usize) {
             let tx = conn.unchecked_transaction()?;
             tx.execute_batch(sql)?;
             tx.pragma_update(None, "user_version", (i + 1) as i64)?;
             tx.commit()?;
+        }
+        if compact {
+            // Give the space the old layout used back to the file system. Optional: a
+            // catalog that cannot be compacted now reuses that space as it grows.
+            if let Err(e) = conn.execute_batch("VACUUM") {
+                eprintln!("catalog: not compacted ({e}); the free space is reused instead");
+            }
+            // Compacting wrote the whole catalog through the write-ahead log: empty it now
+            // rather than at the next write.
+            let _ = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()));
         }
         Ok(Catalog { conn })
     }
@@ -436,6 +540,34 @@ impl Catalog {
             .optional()?)
     }
 
+    /// Record the library bay a drive is in (None: in no bay of a known library).
+    pub fn set_drive_bay(&self, id: i64, library_id: Option<i64>, element: Option<i64>) -> Result<()> {
+        self.conn.execute("UPDATE drives SET library_id = ?2, element = ?3 WHERE id = ?1", params![id, library_id, element])?;
+        Ok(())
+    }
+
+    /// Set a drive's state ("attached", "unattached", "offline").
+    pub fn set_drive_state(&self, id: i64, state: &str) -> Result<()> {
+        self.conn.execute("UPDATE drives SET state = ?2 WHERE id = ?1", params![id, state])?;
+        Ok(())
+    }
+
+    /// Make drive `keep` the one recorded as drive `from`, which goes: `keep` takes its serial,
+    /// bay, state and history, and keeps its own name.
+    pub fn merge_drive(&self, keep: i64, from: i64) -> Result<()> {
+        let tx = self.conn.unchecked_transaction()?;
+        let d = tx.query_row(&format!("SELECT {DRIVE_COLS} FROM drives WHERE id = ?1"), [from], drive_row)?;
+        tx.execute("UPDATE drive_stats SET drive_id = ?1 WHERE drive_id = ?2", params![keep, from])?;
+        tx.execute("UPDATE volume_stats SET drive_id = ?1 WHERE drive_id = ?2", params![keep, from])?;
+        tx.execute("DELETE FROM drives WHERE id = ?1", [from])?;
+        tx.execute(
+            "UPDATE drives SET serial = ?2, library_id = ?3, element = ?4, state = ?5, last_seen = ?6 WHERE id = ?1",
+            params![keep, d.serial, d.library_id, d.element, d.state, d.last_seen],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
     /// Mark attached drives not seen since `since` as offline. Returns their names.
     pub fn mark_unseen_drives_offline(&self, since: i64) -> Result<Vec<String>> {
         let mut out = Vec::new();
@@ -501,6 +633,7 @@ impl Catalog {
                 params![barcode, library_id, element, t, generation],
             )?;
         }
+        self.forget_unnamed(library_id, element)?;
         Ok((self.volume(barcode)?.ok_or_else(|| Error::Invalid("volume vanished".into()))?, inserted))
     }
 
@@ -542,7 +675,70 @@ impl Catalog {
                generation = COALESCE(volumes.generation, ?2)",
             params![name, generation, library_id, element, t],
         )?;
+        self.forget_unnamed(library_id, element)?;
         self.volume(name)?.ok_or_else(|| Error::Invalid("volume vanished".into()))
+    }
+
+    /// Give cartridge `id` another name. What the catalog keeps under its name goes with it:
+    /// its events and its last verify's figures (sessions refer to it by id).
+    pub fn rename_volume(&self, id: i64, new: &str) -> Result<()> {
+        let tx = self.conn.unchecked_transaction()?;
+        let old: String = tx.query_row("SELECT barcode FROM volumes WHERE id = ?1", [id], |r| r.get(0))?;
+        let taken: i64 = tx.query_row("SELECT COUNT(*) FROM volumes WHERE barcode = ?1 AND id != ?2", params![new, id], |r| r.get(0))?;
+        if taken > 0 {
+            return Err(Error::Invalid(format!("{new} is already the name of another cartridge")));
+        }
+        tx.execute("UPDATE volumes SET barcode = ?2, updated_at = ?3 WHERE id = ?1", params![id, new, now()])?;
+        tx.execute(
+            "UPDATE events SET subject = ?2 WHERE subject = ?1 AND kind IN ('tape', 'request', 'recover', 'verify', 'retire', 'overwrite')",
+            params![old, new],
+        )?;
+        tx.execute("UPDATE benchmarks SET key = ?2 WHERE kind = 'verify' AND key = ?1", params![old, new])?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Record the places of library `library_id` where an inventory found cartridges it could
+    /// not name, replacing what an earlier one found.
+    pub fn set_unnamed(&self, library_id: i64, places: &[(i64, Option<String>, Option<i64>)]) -> Result<()> {
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute("DELETE FROM unnamed_cartridges WHERE library_id = ?1", [library_id])?;
+        let t = now();
+        for (element, exception, source) in places {
+            tx.execute(
+                "INSERT OR REPLACE INTO unnamed_cartridges (library_id, element, exception, source, seen_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![library_id, element, exception, source, t],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Places with a cartridge the last inventory could not name, in every library.
+    pub fn unnamed(&self) -> Result<Vec<UnnamedRow>> {
+        let mut st = self.conn.prepare(
+            "SELECT library_id, element, exception, source, seen_at FROM unnamed_cartridges ORDER BY library_id, element",
+        )?;
+        let rows = st.query_map([], |r| {
+            Ok(UnnamedRow { library_id: r.get(0)?, element: r.get(1)?, exception: r.get(2)?, source: r.get(3)?, seen_at: r.get(4)? })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// An unnamed cartridge was moved from `from` to `to`.
+    pub fn unnamed_moved(&self, library_id: i64, from: i64, to: i64) -> Result<()> {
+        self.forget_unnamed(library_id, to)?;
+        self.conn.execute(
+            "UPDATE unnamed_cartridges SET element = ?3, source = ?2 WHERE library_id = ?1 AND element = ?2",
+            params![library_id, from, to],
+        )?;
+        Ok(())
+    }
+
+    fn forget_unnamed(&self, library_id: i64, element: i64) -> Result<()> {
+        self.conn.execute("DELETE FROM unnamed_cartridges WHERE library_id = ?1 AND element = ?2", params![library_id, element])?;
+        Ok(())
     }
 
     /// Remove a cartridge from the catalog, with its statistics. What it holds must have been
@@ -621,6 +817,9 @@ impl Catalog {
                 v.block_size
             ],
         )?;
+        if let (Some(l), Some(e)) = (v.library_id, v.element) {
+            self.forget_unnamed(l, e)?;
+        }
         Ok(())
     }
 
@@ -753,6 +952,96 @@ impl Catalog {
 
 #[cfg(test)]
 mod tests {
+
+    /// A deadline stops a long query, the connection works on, and a deadline dropped in time
+    /// stops nothing.
+    #[test]
+    fn upgrade_keeps_hashes_and_placements() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("catalog.db");
+        {
+            // A catalog as version 10 left it.
+            let conn = Connection::open(&path).unwrap();
+            conn.pragma_update(None, "journal_mode", "WAL").unwrap();
+            for sql in &MIGRATIONS[..10] {
+                conn.execute_batch(sql).unwrap();
+            }
+            conn.pragma_update(None, "user_version", 10).unwrap();
+            conn.execute_batch(
+                "INSERT INTO volumes (id, barcode, kind, state, registered_at, updated_at) VALUES (1, 'V1', 'data', 'active', 0, 0);
+                 INSERT INTO paths (id, parent, name) VALUES (2, 1, x'61');
+                 INSERT INTO sessions (id, uuid, level, started, status, host, sources) VALUES (1, 'u1', 'full', 0, 'complete', 'h', '[]');
+                 INSERT INTO objects (id, session_id, path_id, seq, kind, mode, uid, gid, size, mtime_ns, atime_ns, ctime_ns,
+                                      dev, ino, nlink, rdev, status)
+                   VALUES (1, 1, 2, 1, 'file', 420, 0, 0, 3, 0, 0, 0, 0, 0, 1, 0, 'ok');
+                 INSERT INTO object_hashes VALUES (1, 'blake3', 'content', 'blake3', '00ff10');
+                 INSERT INTO object_hashes VALUES (1, 'src', 'fingerprint', 'src', 'Not-Hex');
+                 INSERT INTO chunks (id, object_id, seq, offset, raw_len, stored_len, codec, blake3) VALUES (7, 1, 0, 0, 3, 3, 0, x'00');
+                 INSERT INTO placements VALUES (7, 1, 1, 0, 40, 0, NULL), (7, 2, 1, 0, 90, 16, 3);",
+            )
+            .unwrap();
+        }
+        let c = Catalog::open(&path).unwrap();
+        assert_eq!(c.schema_version().unwrap(), MIGRATIONS.len() as i64);
+        let wal = std::fs::metadata(dir.path().join("catalog.db-wal")).map_or(0, |m| m.len());
+        assert_eq!(wal, 0, "the upgrade leaves an empty write-ahead log");
+        let h = c.hashes(1).unwrap();
+        assert_eq!(
+            h.iter().map(|h| (h.profile.as_str(), h.kind.as_str(), h.digest.as_str())).collect::<Vec<_>>(),
+            [("blake3", "content", "00ff10"), ("src", "fingerprint", "Not-Hex")]
+        );
+        assert_eq!(c.find_content("blake3", "00ff10", 3, 1).unwrap().map(|(o, s)| (o.id, s)), Some((1, "u1".into())));
+        assert_eq!(c.find_content("blake3", "00ff11", 3, 1).unwrap(), None);
+        let p = c.chunk_placements(1).unwrap();
+        assert_eq!(p.iter().map(|p| (p.placement.copy, p.placement.block)).collect::<Vec<_>>(), [(1, 40), (2, 90)]);
+        assert_eq!(c.chunks_at(1, 2, 90, 16).unwrap(), [7]);
+        // A profile keeps one hash: a content hash replaces that profile's fingerprint.
+        c.insert_hash(1, &HashRow { profile: "src".into(), kind: "content".into(), algo: "sha256".into(), digest: "abcd".into() }).unwrap();
+        assert_eq!(c.hashes(1).unwrap()[1], HashRow { profile: "src".into(), kind: "content".into(), algo: "sha256".into(), digest: "abcd".into() });
+        assert_eq!(c.hashes(1).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn wal_shrinks_after_a_large_transaction() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("catalog.db");
+        let wal = dir.path().join("catalog.db-wal");
+        let c = Catalog::open(&path).unwrap();
+        c.conn.execute_batch("CREATE TABLE big(b BLOB)").unwrap();
+        c.begin().unwrap();
+        for _ in 0..(WAL_KEEP / (1 << 20) + 32) {
+            c.conn.execute("INSERT INTO big VALUES (zeroblob(1048576))", []).unwrap();
+        }
+        c.commit().unwrap();
+        let peak = std::fs::metadata(&wal).unwrap().len();
+        assert!(peak > WAL_KEEP as u64, "{peak}");
+        // The commit's checkpoint moved it all into the database; the next write starts the
+        // log over and cuts the file back.
+        c.conn.execute("DELETE FROM big WHERE rowid = 1", []).unwrap();
+        let after = std::fs::metadata(&wal).unwrap().len();
+        assert!(after <= WAL_KEEP as u64, "{peak} -> {after}");
+    }
+
+    #[test]
+    fn deadline_interrupts_a_long_query_only() {
+        let c = Catalog::in_memory().unwrap();
+        let long = "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n) SELECT count(*) FROM n";
+        let started = std::time::Instant::now();
+        let d = c.deadline(std::time::Duration::from_millis(200));
+        let e: Error = c.conn.query_row(long, [], |r| r.get::<_, i64>(0)).unwrap_err().into();
+        assert!(e.interrupted(), "{e}");
+        // Time is up: a request's later statements stop too.
+        let again: Error = c.conn.query_row(long, [], |r| r.get::<_, i64>(0)).unwrap_err().into();
+        assert!(again.interrupted(), "{again}");
+        drop(d);
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+        let d = c.deadline(std::time::Duration::from_millis(50));
+        let one: i64 = c.conn.query_row("SELECT 1", [], |r| r.get(0)).unwrap();
+        drop(d);
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        let n: i64 = c.conn.query_row("WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 100000) SELECT count(*) FROM n", [], |r| r.get(0)).unwrap();
+        assert_eq!((one, n), (1, 100000));
+    }
     use super::*;
 
     fn lib() -> LibraryRow {

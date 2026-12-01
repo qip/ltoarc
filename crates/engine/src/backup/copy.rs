@@ -174,6 +174,10 @@ pub fn copy_session(
         stack: VecDeque::new(),
         stack_bytes: 0,
         stack_limit: 0,
+        meta_rx: crossbeam_channel::never(),
+        large_rx: crossbeam_channel::never(),
+        ahead_meta: VecDeque::new(),
+        ahead_large: VecDeque::new(),
     };
     cat.begin()?;
     let result = std::thread::scope(|s| -> Result<WriterStats> {

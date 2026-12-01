@@ -3,7 +3,8 @@
 //! Pages (web/*, built into the binary) over a JSON API on the catalog and the scheduler:
 //! drives and libraries, cartridges, sessions, the archive as of any time, jobs and their
 //! runs with live logs. Actions (run a job, restore, verify, load and unload, moving
-//! cartridges between slots, inventory, wear check, cleaning, an ad-hoc backup or its plan)
+//! cartridges between slots, inventory, hardware scan, wear check, cleaning, an ad-hoc backup
+//! or its plan)
 //! run as child `ltoarc` commands that
 //! the daemon tracks, recorded as runs of the pseudo-job `@KIND` with their logs.
 //!
@@ -13,6 +14,7 @@
 //! page on another site cannot send. Bind to loopback, or put a TLS proxy in front.
 
 use std::collections::{BTreeMap, HashMap};
+use std::time::Duration;
 use std::ffi::OsString;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -36,6 +38,8 @@ pub struct Web {
     pub child_args: Vec<OsString>,
     pub lock_dir: PathBuf,
     pub token: String,
+    /// `[backup]` from the config: the defaults the backup dialog starts from.
+    pub backup: crate::ctx::BackupDefaults,
 }
 
 const INDEX: &str = include_str!("../web/index.html");
@@ -188,6 +192,92 @@ fn object_json(o: &ObjectRow) -> Value {
     })
 }
 
+/// Large catalog requests: one at a time across the web workers ([`Worker::heavy`]).
+static HEAVY: Mutex<()> = Mutex::new(());
+/// How long a large catalog request may take before it is stopped.
+const HEAVY_BUDGET: Duration = Duration::from_secs(20);
+/// How long a listing may spend looking up cartridges before it goes without them.
+const LIST_BUDGET: Duration = Duration::from_secs(2);
+
+/// Lower this thread's CPU priority (nice 10) and I/O priority (best effort, lowest level), so
+/// a running backup wins over it. Best effort: failures are ignored.
+fn background_priority() {
+    // SAFETY: plain syscalls about the calling thread.
+    unsafe {
+        let tid = libc::gettid();
+        libc::setpriority(libc::PRIO_PROCESS, tid as libc::id_t, 10);
+        // ioprio_set(IOPRIO_WHO_PROCESS, tid, IOPRIO_CLASS_BE << 13 | 7)
+        libc::syscall(libc::SYS_ioprio_set, 1, tid, (2 << 13) | 7);
+    }
+}
+
+/// The error is a catalog query stopped by its deadline.
+fn interrupted(e: &anyhow::Error) -> bool {
+    e.chain().any(|c| c.downcast_ref::<ltoarc_catalog::Error>().is_some_and(|x| x.interrupted()))
+}
+
+/// Which session backed up each of `objects`, when, and the cartridges holding its data. With a
+/// `budget`, cartridges are left out if looking them up takes longer (then false).
+fn backed_up(cat: &Catalog, objects: &[&ObjectRow], budget: Option<Duration>) -> Result<(BackedUp, bool)> {
+    let sessions: HashMap<i64, SessionRow> = cat.sessions()?.into_iter().map(|s| (s.id, s)).collect();
+    let ids: Vec<i64> = objects.iter().filter(|o| o.kind == "file").map(|o| o.id).collect();
+    let deadline = budget.map(|b| cat.deadline(b));
+    let tapes = cat.objects_volumes(&ids);
+    drop(deadline);
+    let (tapes, complete) = match tapes {
+        Ok(t) => (t, true),
+        Err(e) if e.interrupted() => (HashMap::new(), false),
+        Err(e) => return Err(e.into()),
+    };
+    Ok((BackedUp { sessions, tapes }, complete))
+}
+
+/// About the folder `id` (at `path`) in `view`: see [`Worker::tree`].
+fn tree_summary(cat: &Catalog, path: &str, id: i64, view: View) -> Result<Value> {
+    let sum = cat.summarize(id, view)?;
+    let all: HashMap<i64, SessionRow> = cat.sessions()?.into_iter().map(|s| (s.id, s)).collect();
+    let (mut files, mut bytes, mut entries) = (0i64, 0i64, 0i64);
+    let mut sessions: Vec<Value> = Vec::new();
+    for (sid, f, b, n) in &sum.sessions {
+        files += f;
+        bytes += b;
+        entries += n;
+        if let Some(s) = all.get(sid) {
+            sessions.push(json!({ "short": &s.uuid[..8.min(s.uuid.len())], "started": s.started, "job": s.job, "level": s.level,
+                "status": session_status(s), "files": f, "bytes": b, "entries": n }));
+        }
+    }
+    sessions.sort_by_key(|s| std::cmp::Reverse(s["started"].as_i64().unwrap_or(0)));
+    let tapes: Vec<Value> = sum.tapes.iter().map(|(copy, barcode, f, b)| json!({ "copy": copy, "barcode": barcode, "files": f, "bytes": b })).collect();
+    Ok(json!({ "path": path, "entries": entries, "files": files, "bytes": bytes,
+        "last_backup": sessions.first().map(|s| s["started"].clone()), "sessions": sessions, "tapes": tapes }))
+}
+
+/// Sessions and cartridges for annotating archive listings.
+struct BackedUp {
+    sessions: HashMap<i64, SessionRow>,
+    tapes: HashMap<i64, Vec<(i64, String)>>,
+}
+
+impl BackedUp {
+    /// Add to `j` (the object's JSON) when and by which session `o` was backed up, and where its
+    /// data is: "tapes", the cartridges of its first copy, and "copies", how many copies.
+    fn annotate(&self, o: &ObjectRow, j: &mut Value) {
+        if let Some(s) = self.sessions.get(&o.session_id) {
+            j["session_short"] = s.uuid[..8.min(s.uuid.len())].into();
+            j["backed_up"] = s.started.into();
+            j["job"] = s.job.clone().into();
+        }
+        if let Some(t) = self.tapes.get(&o.id) {
+            let first = t.iter().map(|x| x.0).min().unwrap_or(1);
+            j["tapes"] = t.iter().filter(|x| x.0 == first).map(|x| x.1.clone()).collect::<Vec<_>>().into();
+            let mut copies: Vec<i64> = t.iter().map(|x| x.0).collect();
+            copies.dedup();
+            j["copies"] = copies.len().into();
+        }
+    }
+}
+
 fn session_status(s: &SessionRow) -> &str {
     if s.expired_at.is_some() { "expired" } else { &s.status }
 }
@@ -311,10 +401,14 @@ impl Worker<'_> {
             (Method::Get, "/api/ls") => self.ls(q),
             (Method::Get, "/api/stat") => self.stat(q),
             (Method::Get, "/api/find") => self.find(q),
+            (Method::Get, "/api/tree") => self.tree(q),
+            (Method::Get, "/api/folders") => self.folders(q),
             (Method::Get, "/api/jobs") => self.jobs(),
             (Method::Get, "/api/runs") => self.runs(q),
             (Method::Get, "/api/log") => self.log(q),
             (Method::Get, "/api/drive") => self.drive(arg(q, "name")?),
+            (Method::Get, "/api/host") => self.host(),
+            (Method::Get, "/api/space") => self.space(arg(q, "path")?),
             (Method::Post, "/api/run-job") => {
                 let name = text(&body, "name")?.ok_or_else(|| http(400, "missing name"))?;
                 crate::daemon::queue(&mut self.web.shared.lock().unwrap(), &name).map_err(|e| http(409, e.to_string()))?;
@@ -324,6 +418,61 @@ impl Worker<'_> {
             (Method::Post, "/api/stop") => self.stop(&body),
             _ => Err(http(404, "no such call")),
         }
+    }
+
+    // --- buffering ---------------------------------------------------------------------------
+
+    /// What the backup dialog needs to size the buffer and estimate shoe-shining: this host's
+    /// memory, the config's defaults, and each drive's thrashing as `calibrate` measured it
+    /// (or as an IBM LTO-8 with LTO-7 media did, for drives not calibrated).
+    fn host(&self) -> Result<Value> {
+        use ltoarc_engine::bench::DriveBench;
+        let stats = |b: &DriveBench, taken: Option<i64>| {
+            json!({
+                "max_write_mbps": b.max_write_mbps, "full_per_gb": b.thrash_full_per_gb, "per_stop": b.thrash_per_stop,
+                "paced": b.thrash_paced, "taken": taken,
+            })
+        };
+        let benches = self.cat.benchmarks()?;
+        let drives: Vec<Value> = self
+            .cat
+            .drives()?
+            .iter()
+            .map(|d| {
+                let prefix = format!("{}/", d.serial);
+                let measured: Vec<Value> = benches
+                    .iter()
+                    .filter(|(kind, key, _, _)| kind == "drive" && key.starts_with(&prefix))
+                    .filter_map(|(_, key, taken, data)| {
+                        let b: DriveBench = serde_json::from_value(data.clone()).ok()?;
+                        b.thrash_per_stop?;
+                        let mut j = stats(&b, Some(*taken));
+                        j["generation"] = json!(&key[prefix.len()..]);
+                        Some(j)
+                    })
+                    .collect();
+                json!({ "name": d.name, "product": d.product.trim(), "generation": d.generation, "measured": measured })
+            })
+            .collect();
+        let b = &self.web.backup;
+        Ok(json!({
+            "mem_total": ltoarc_engine::ringbuf::meminfo("MemTotal:"),
+            "mem_available": ltoarc_engine::ringbuf::meminfo("MemAvailable:"),
+            "buffer_default": ltoarc_engine::ringbuf::Config::default_for_host().capacity,
+            "backup": { "pace": b.pace, "buffer": b.buffer, "spool": b.spool, "spool_size": b.spool_size },
+            "drives": drives,
+            "assumed": stats(&DriveBench::assumed(), None),
+        }))
+    }
+
+    /// Free space for a spool folder (or the nearest folder above it that exists).
+    fn space(&self, path: &str) -> Result<Value> {
+        let p = Path::new(path);
+        if !p.is_absolute() {
+            return Err(http(400, "the spool folder must be an absolute path"));
+        }
+        let at = p.ancestors().find(|a| a.exists()).unwrap_or(Path::new("/"));
+        Ok(json!({ "path": path, "exists": p.is_dir(), "free": crate::archive::free_space(at)? }))
     }
 
     // --- hardware and cartridges ----------------------------------------------------------
@@ -421,6 +570,7 @@ impl Worker<'_> {
         let vols = self.cat.volumes()?;
         let drives = self.cat.drives()?;
         let sessions = self.cat.sessions()?;
+        let unnamed = self.cat.unnamed()?;
         let mut out = Vec::new();
         for l in &libs {
             let mut elements = Vec::new();
@@ -430,9 +580,13 @@ impl Worker<'_> {
                     let addr = base + n - 1;
                     let v = vols.iter().find(|v| v.library_id == Some(l.id) && v.element == Some(addr));
                     let d = drives.iter().find(|d| d.library_id == Some(l.id) && d.element == Some(addr));
+                    // A cartridge the last inventory found here but could not name.
+                    let u = unnamed.iter().find(|u| u.library_id == l.id && u.element == addr).filter(|_| v.is_none());
                     elements.push(json!({
                         "kind": kind, "n": n, "name": l.element_name(addr),
                         "volume": v.map(|v| self.volume_json(v, &libs, &sessions)).transpose()?,
+                        "unnamed": u.map(|u| json!({ "exception": u.exception, "seen": u.seen_at,
+                            "from": u.source.map(|s| l.element_name(s)) })),
                         "drive": d.map(|d| d.name.clone()), "attached": d.map(|d| d.state == "attached"),
                     }));
                 }
@@ -487,6 +641,35 @@ impl Worker<'_> {
             .collect::<Vec<_>>()
             .into();
         j["drives"] = drives.iter().filter(|d| d.state == "attached").map(|d| d.name.clone()).collect::<Vec<_>>().into();
+        // The drives that can tell whether it can become an M8 (and make it one).
+        j["m8_drives"] = drives
+            .iter()
+            .filter(|d| d.state == "attached" && d.library_id == v.library_id && d.generation.as_deref() == Some("LTO-8"))
+            .map(|d| d.name.clone())
+            .collect::<Vec<_>>()
+            .into();
+        // Jobs whose tape sets reach it by name (a rename takes it out of them).
+        let all = self.cat.volumes()?;
+        let sh = self.web.shared.lock().unwrap();
+        let mut in_jobs = Vec::new();
+        for (name, job) in &sh.jobs.job {
+            for (key, spec) in [("tape", &job.tape), ("tape2", &job.tape2), ("tapes", &job.tapes), ("from", &job.from), ("to", &job.to)] {
+                let Some(spec) = spec else { continue };
+                if crate::tape::resolve_quietly(&all, spec).is_ok_and(|set| set.iter().any(|x| x.id == v.id)) {
+                    in_jobs.push(json!({ "job": name, "key": key, "spec": spec }));
+                }
+            }
+        }
+        drop(sh);
+        j["in_jobs"] = in_jobs.into();
+        // The latest verify's figures (kept by `ltoarc verify`).
+        j["last_verify"] = match self.cat.benchmark("verify", barcode)? {
+            Some((at, mut d)) => {
+                d["at"] = at.into();
+                d
+            }
+            None => Value::Null,
+        };
         Ok(j)
     }
 
@@ -574,32 +757,45 @@ impl Worker<'_> {
         let path = q.get("path").map(String::as_str).filter(|p| p.starts_with('/')).unwrap_or("/");
         let view = self.view(q)?;
         let id = self.path_id(path)?;
-        let mut entries: Vec<(Vec<u8>, Option<ObjectRow>)> = self.cat.entries(id, view)?.into_iter().map(|(_, n, o)| (n, o)).collect();
+        let mut entries: Vec<(i64, Vec<u8>, Option<ObjectRow>)> = self.cat.entries(id, view)?;
         entries.sort_by(|a, b| {
             let dir = |o: &Option<ObjectRow>| o.as_ref().is_none_or(|o| o.kind == "dir");
-            dir(&b.1).cmp(&dir(&a.1)).then_with(|| a.0.cmp(&b.0))
+            dir(&b.2).cmp(&dir(&a.2)).then_with(|| a.1.cmp(&b.1))
         });
         let total = entries.len();
         let base = path.trim_end_matches('/');
+        let shown: Vec<&ObjectRow> = entries.iter().take(LIST_MAX).filter_map(|(_, _, o)| o.as_ref()).collect();
+        // Cartridges only if they can be looked up quickly; folders' dates come separately
+        // (`folders`), as they mean reading everything under them.
+        let (backed, complete) = backed_up(&self.cat, &shown, Some(LIST_BUDGET))?;
         let list: Vec<Value> = entries
             .iter()
             .take(LIST_MAX)
-            .map(|(name, o)| {
+            .map(|(pid, name, o)| {
                 let name = lossy(name);
                 let full = format!("{base}/{name}");
-                match o {
+                let mut j = match o {
                     Some(o) => {
                         let mut j = object_json(o);
-                        j["name"] = name.into();
-                        j["path"] = full.into();
+                        backed.annotate(o, &mut j);
                         j
                     }
-                    None => json!({ "name": name, "path": full, "kind": "dir", "implied": true }),
+                    None => json!({ "kind": "dir", "implied": true }),
+                };
+                j["name"] = name.into();
+                j["path"] = full.into();
+                if j["kind"] == "dir" {
+                    // Its own record says little about what it holds: see `folders`.
+                    for k in ["session_short", "backed_up", "job"] {
+                        j.as_object_mut().map(|m| m.remove(k));
+                    }
                 }
+                let _ = pid;
+                j
             })
             .collect();
         let me = if id == ROOT_PATH { None } else { self.cat.latest(id, view)? };
-        Ok(json!({ "path": path, "entries": list, "total": total, "self": me.as_ref().map(object_json) }))
+        Ok(json!({ "path": path, "entries": list, "total": total, "self": me.as_ref().map(object_json), "tapes_complete": complete }))
     }
 
     fn stat(&self, q: &HashMap<String, String>) -> Result<Value> {
@@ -643,6 +839,12 @@ impl Worker<'_> {
                     None
                 };
                 let mut j = object_json(o);
+                if let Some(s) = sessions.iter().find(|s| s.id == o.session_id) {
+                    j["session_short"] = s.uuid[..8.min(s.uuid.len())].into();
+                    j["backed_up"] = s.started.into();
+                    j["job"] = s.job.clone().into();
+                    j["session_status"] = session_status(s).into();
+                }
                 j["hashes"] = hashes.into();
                 j["locations"] = locations.into();
                 j["xattrs"] = xattrs.into();
@@ -667,6 +869,67 @@ impl Worker<'_> {
         Ok(json!({ "path": path, "current": detail, "versions": versions }))
     }
 
+    /// Run `f` on a read-only connection of its own, in a thread of its own at low CPU and I/O
+    /// priority, stopped after `budget`: for requests that read much of the catalog (a folder's
+    /// summary, finding files). One at a time across the web workers, so the others stay free
+    /// (the Stop button of a running backup among them). Backups run in processes of their own
+    /// and write through WAL, which readers never block; this keeps them from competing with
+    /// such a request for CPU and the catalog's disk.
+    fn heavy<T: Send>(&self, what: &str, budget: Duration, f: impl FnOnce(&Catalog) -> Result<T> + Send) -> Result<T> {
+        let _one = match HEAVY.try_lock() {
+            Ok(g) => g,
+            Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                return Err(http(429, "another large catalog request is being answered; try again in a moment"));
+            }
+        };
+        let path = &self.web.catalog;
+        let done = std::thread::scope(|s| {
+            s.spawn(|| -> Result<T> {
+                background_priority();
+                let cat = Catalog::open_reader(path)?;
+                let _deadline = cat.deadline(budget);
+                f(&cat)
+            })
+            .join()
+        })
+        .map_err(|_| anyhow!("{what}: the thread panicked"))?;
+        done.map_err(|e| {
+            if interrupted(&e) {
+                http(503, format!("{what} would take longer than {} s; open a smaller folder", budget.as_secs()))
+            } else {
+                e
+            }
+        })
+    }
+
+    /// About a folder in a view: what it holds, which sessions backed that up (the newest is
+    /// its last backup), and the cartridges it is on.
+    fn tree(&self, q: &HashMap<String, String>) -> Result<Value> {
+        let path = q.get("path").map(String::as_str).filter(|p| p.starts_with('/')).unwrap_or("/").to_string();
+        let view = self.view(q)?;
+        let id = self.path_id(&path)?;
+        self.heavy("Summing up this folder", HEAVY_BUDGET, move |cat| tree_summary(cat, &path, id, view))
+    }
+
+    /// For each folder in a folder: the last session that backed up anything in it.
+    fn folders(&self, q: &HashMap<String, String>) -> Result<Value> {
+        let path = q.get("path").map(String::as_str).filter(|p| p.starts_with('/')).unwrap_or("/");
+        let view = self.view(q)?;
+        let id = self.path_id(path)?;
+        self.heavy("Dating the folders here", HEAVY_BUDGET, move |cat| {
+            let last = cat.last_backups(id, view)?;
+            let sessions: HashMap<i64, SessionRow> = cat.sessions()?.into_iter().map(|s| (s.id, s)).collect();
+            let mut out = serde_json::Map::new();
+            for (cid, name) in cat.child_paths(id)? {
+                if let Some(s) = last.get(&cid).and_then(|(sid, _)| sessions.get(sid)) {
+                    out.insert(lossy(&name), json!({ "session_short": &s.uuid[..8.min(s.uuid.len())], "backed_up": s.started, "job": s.job }));
+                }
+            }
+            Ok(Value::Object(out))
+        })
+    }
+
     fn find(&self, q: &HashMap<String, String>) -> Result<Value> {
         let pattern = arg(q, "pattern")?;
         let view = self.view(q)?;
@@ -676,22 +939,39 @@ impl Worker<'_> {
         };
         let pat = if pattern.contains('/') { pattern.to_string() } else { format!("**/{pattern}") };
         let m = Glob::new(&pat).map_err(|e| http(400, e.to_string()))?.compile_matcher();
+        self.heavy("Finding files", HEAVY_BUDGET, move |cat| find_in(cat, root, view, &m))
+    }
+}
+
+/// Paths under `root` (in `view`) that `m` matches, with when and where they were backed up.
+fn find_in(cat: &Catalog, root: i64, view: View, m: &globset::GlobMatcher) -> Result<Value> {
+    {
         let mut out = Vec::new();
         let mut total = 0;
-        for (path, o) in self.cat.resolve(root, view)? {
+        for (path, o) in cat.resolve(root, view)? {
             let p = lossy(&path);
             if m.is_match(&p) {
                 total += 1;
                 if out.len() < LIST_MAX {
-                    let mut j = object_json(&o);
-                    j["path"] = p.into();
-                    out.push(j);
+                    out.push((p, o));
                 }
             }
         }
+        let (backed, _) = backed_up(cat, &out.iter().map(|(_, o)| o).collect::<Vec<_>>(), None)?;
+        let out: Vec<Value> = out
+            .into_iter()
+            .map(|(p, o)| {
+                let mut j = object_json(&o);
+                j["path"] = p.into();
+                backed.annotate(&o, &mut j);
+                j
+            })
+            .collect();
         Ok(json!({ "matches": out, "total": total }))
     }
+}
 
+impl Worker<'_> {
     // --- jobs, runs, tasks ---------------------------------------------------------------
 
     fn running(&self) -> Result<Vec<Value>> {
@@ -759,9 +1039,11 @@ impl Worker<'_> {
         let mut buf = Vec::new();
         f.take(LOG_CHUNK).read_to_end(&mut buf)?;
         let running = self.web.shared.lock().unwrap().tasks.iter().any(|t| t.run_id == id) || (run.ended.is_none() && run.status == "running");
+        // What a task was started with, when it is one that can be started again.
+        let request = std::fs::read(request_file(&real)).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok()).unwrap_or(Value::Null);
         Ok(json!({
             "run": run_json(&run), "text": lossy(&buf), "from": from, "offset": from + buf.len() as u64, "size": size,
-            "skipped": skipped, "running": running,
+            "skipped": skipped, "running": running, "request": request,
         }))
     }
 
@@ -790,6 +1072,7 @@ impl Worker<'_> {
             Ok(list)
         };
         let mut args: Vec<OsString> = Vec::new();
+        let mut request: Option<Value> = None;
         let title = match kind.as_str() {
             "restore" => {
                 let ps = paths("paths")?;
@@ -832,9 +1115,14 @@ impl Worker<'_> {
                 opt(&mut args, "tape2", "tape2")?;
                 opt(&mut args, "job", "job")?;
                 opt(&mut args, "level", "level")?;
+                // A plan always scans: without the sizes it cannot say whether the cartridges suffice.
                 let dry = flag(b, "dry_run");
+                let scan = dry || flag(b, "scan");
                 if dry {
-                    args.extend(["--dry-run".into(), "--plan=scan".into()]);
+                    args.push("--dry-run".into());
+                }
+                if scan {
+                    args.push("--plan=scan".into());
                 }
                 if flag(b, "overwrite") {
                     args.extend(["--overwrite".into(), "--yes".into()]);
@@ -845,8 +1133,25 @@ impl Worker<'_> {
                 if flag(b, "delete_source") && !dry {
                     args.push("--delete-source".into());
                 }
+                // How the drive is fed and how much is buffered.
+                opt(&mut args, "pace", "pace")?;
+                opt(&mut args, "buffer", "buffer")?;
+                if flag(b, "no_spool") {
+                    args.push("--no-spool".into());
+                } else {
+                    opt(&mut args, "spool", "spool")?;
+                    opt(&mut args, "spool-size", "spool_size")?;
+                }
                 args.push("--".into());
                 args.extend(ps.iter().map(OsString::from));
+                // Kept with the run, so the page can offer it again (a plan, for real).
+                request = Some(json!({
+                    "kind": "backup", "sources": ps, "tape": tape, "tape2": text(b, "tape2")?, "job": text(b, "job")?,
+                    "level": text(b, "level")?, "scan": scan, "dry_run": dry, "overwrite": flag(b, "overwrite"),
+                    "resume": flag(b, "resume"), "delete_source": flag(b, "delete_source") && !dry,
+                    "pace": text(b, "pace")?, "buffer": text(b, "buffer")?, "spool": text(b, "spool")?,
+                    "spool_size": text(b, "spool_size")?, "no_spool": flag(b, "no_spool"),
+                }));
                 format!("{}back up {} to {tape}", if dry { "plan: " } else { "" }, ps.join(", "))
             }
             "copy" => {
@@ -899,9 +1204,79 @@ impl Worker<'_> {
                 };
                 format!("{}copy {what} to {to}{}", if dry { "plan: " } else { "" }, if from_source { " from the source disks" } else { "" })
             }
+            "m8test" => {
+                // Whether an LTO-7 cartridge can still become an M8; nothing is written to it.
+                let bc = need("barcode")?;
+                let v = self.cat.volume(&bc)?.ok_or_else(|| http(400, format!("no cartridge {bc}")))?;
+                if v.kind == "cleaning" {
+                    return Err(http(400, format!("{bc} is a cleaning cartridge")));
+                }
+                args.extend(["tape".into(), "m8-test".into()]);
+                if let Some(d) = drive("drive")? {
+                    args.push(format!("--drive={d}").into());
+                }
+                args.extend(["--".into(), v.barcode.clone().into()]);
+                format!("M8 test {}", v.barcode)
+            }
             "inventory" => {
                 args.extend(["tape".into(), "register".into()]);
                 "read the library inventories".into()
+            }
+            "hwscan" => {
+                // Finds libraries and drives (and which bay each drive is in). Not while a drive
+                // works: the scan asks every drive who it is.
+                for d in self.cat.drives()?.iter().filter(|d| d.state == "attached") {
+                    if let Some(who) = self.leases.busy(d)? {
+                        return Err(http(409, format!("drive {} is in use ({who}); scan when it is free", d.name)));
+                    }
+                }
+                args.extend(["hw".into(), "scan".into()]);
+                "scan for libraries and drives".into()
+            }
+            "generation" => {
+                // The generation of a cartridge not written yet whose barcode does not say it.
+                let bc = need("barcode")?;
+                let v = self.cat.volume(&bc)?.ok_or_else(|| http(400, format!("no cartridge {bc}")))?;
+                let g = need("generation")?;
+                let g = g.parse::<ltoarc_device::Generation>().map_err(|e| http(400, e))?;
+                args.extend(["tape".into(), "generation".into(), g.name().into(), "--".into(), v.barcode.clone().into()]);
+                format!("record {} as {g}", v.barcode)
+            }
+            "rename" => {
+                // A cartridge named by hand gets another name.
+                let bc = need("barcode")?;
+                let v = self.cat.volume(&bc)?.ok_or_else(|| http(400, format!("no cartridge {bc}")))?;
+                if v.labelled {
+                    return Err(http(400, format!("{bc} has a barcode the library reads; only cartridges named by hand can be renamed")));
+                }
+                let name = need("name")?;
+                crate::tape::check_name(&name).map_err(|e| http(400, e.to_string()))?;
+                if self.cat.volume(&name)?.is_some() {
+                    return Err(http(400, format!("{name} is already the name of another cartridge")));
+                }
+                args.extend(["tape".into(), "rename".into(), "--".into(), v.barcode.clone().into(), name.clone().into()]);
+                format!("rename {} to {name}", v.barcode)
+            }
+            "name" => {
+                // A cartridge without a readable barcode, named where it is (a slot or I/E slot).
+                let lib = need("library")?;
+                let lib = self.cat.library(&lib)?.ok_or_else(|| http(400, format!("no library {lib}")))?;
+                let place = need("place")?;
+                let p: crate::arrange::Place = place.parse().map_err(|e: anyhow::Error| http(400, e.to_string()))?;
+                if p == crate::arrange::Place::Ie(None) {
+                    return Err(http(400, "say which I/E slot"));
+                }
+                let name = need("name")?;
+                if self.cat.volume(&name)?.is_none_or(|v| v.labelled) {
+                    crate::tape::check_name(&name).map_err(|e| http(400, e.to_string()))?;
+                }
+                args.extend(["tape".into(), "register".into(), format!("--library={}", lib.name).into(), format!("--slot={}", p.arg()).into()]);
+                args.push(format!("--name={name}").into());
+                if let Some(g) = text(b, "generation")? {
+                    g.parse::<ltoarc_device::Generation>().map_err(|e| http(400, e))?;
+                    args.push(format!("--generation={g}").into());
+                }
+                format!("name the cartridge in {} {p}: {name}", lib.name)
             }
             "check" => {
                 args.extend(["stats".into(), "check".into()]);
@@ -972,6 +1347,12 @@ impl Worker<'_> {
         let log = self.web.state.join("logs").join(format!("@{kind}")).join(format!("{}.log", now.format("%Y%m%dT%H%M%S%.3f")));
         // A task's run is named by what it does.
         let run_id = self.cat.start_job_run(&format!("@{kind}"), &title, Some(&log.to_string_lossy()))?;
+        if let Some(rq) = &request {
+            let saved = std::fs::create_dir_all(log.parent().unwrap()).and_then(|_| std::fs::write(request_file(&log), rq.to_string()));
+            if let Err(e) = saved {
+                eprintln!("ltoarcd: warning: could not keep the request of {title}: {e}");
+            }
+        }
         let title_env = OsString::from(&title);
         let child = match crate::daemon::spawn_ltoarc(&self.web.exe, &self.web.child_args, &args, &log, &[("LTOARC_TASK", &title_env)]) {
             Ok(c) => c,
@@ -1038,6 +1419,11 @@ fn magazines(slots: i64, ie: i64) -> Option<Value> {
         rows.chunks(per).rev().map(|m| m.iter().rev().cloned().collect::<Vec<_>>()).collect::<Vec<_>>().into()
     };
     Some(json!({ "left": side(&sides[0]), "right": side(&sides[1]) }))
+}
+
+/// Where a task's request is kept: beside its log.
+fn request_file(log: &Path) -> PathBuf {
+    log.with_extension("json")
 }
 
 fn run_json(r: &ltoarc_catalog::JobRun) -> Value {

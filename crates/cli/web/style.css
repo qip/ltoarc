@@ -218,6 +218,10 @@ a.slot:hover { text-decoration: none; border-color: var(--accent); }
 .slot.cleaning { box-shadow: inset 3px 0 0 var(--info); }
 .slot.foreign { box-shadow: inset 3px 0 0 var(--faint); }
 .slot.none { border-style: dashed; border-color: var(--border); background: transparent; opacity: .45; }
+.slot.unnamed { border-style: dashed; border-color: var(--warn); background: var(--warn-soft); font: inherit; }
+.slot.unnamed .bc { color: var(--warn); }
+button.slot.unnamed { cursor: pointer; }
+button.slot.unnamed:hover { border-style: solid; }
 a.slot[draggable=true] { cursor: grab; }
 .slot.dragging { opacity: .4; }
 .slot.over { outline: 2px solid var(--accent); outline-offset: -1px; background: var(--accent-soft); }
@@ -260,6 +264,8 @@ a.slot[draggable=true] { cursor: grab; }
 /* browse */
 .browse { display: grid; grid-template-columns: minmax(0, 1fr); gap: 16px; align-items: start; }
 .browse.open { grid-template-columns: minmax(0, 1fr) 380px; }
+/* Next to an open panel, the listing drops its less used columns. */
+@media (min-width: 1101px) { .browse.open .wideonly { display: none; } }
 @media (max-width: 1100px) { .browse.open { grid-template-columns: 1fr; } }
 .pathbar { display: flex; align-items: center; gap: 2px; flex-wrap: wrap; font-size: 14px; }
 .pathbar a, .pathbar span { padding: 2px 4px; border-radius: 4px; }
@@ -282,7 +288,7 @@ a.slot[draggable=true] { cursor: grab; }
 .digest { font-family: var(--mono); font-size: 11.5px; overflow-wrap: anywhere; }
 
 /* forms */
-input[type=text], input[type=search], input[type=password], input[type=datetime-local], select, textarea {
+input[type=text], input[type=number], input[type=search], input[type=password], input[type=datetime-local], select, textarea {
   font: inherit; color: var(--text); background: var(--surface); border: 1px solid var(--border-strong); border-radius: 7px; padding: 6px 10px; min-width: 0;
 }
 textarea { font-family: var(--mono); font-size: 12.5px; resize: vertical; }
@@ -340,3 +346,6 @@ dialog .df { display: flex; justify-content: flex-end; gap: 8px; padding: 14px 2
 
 .spinner { color: var(--muted); padding: 40px 0; text-align: center; }
 .error { padding: 14px 16px; border-radius: 8px; background: var(--bad-soft); color: var(--bad); }
+
+/* The backup dialog's memory buffer slider. */
+label.field input[type=range] { width: 100%; padding: 0; border: none; background: none; box-shadow: none; }

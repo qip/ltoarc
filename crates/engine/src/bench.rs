@@ -35,6 +35,49 @@ pub struct DriveBench {
     pub floor_mbps: f64,
     /// False when `floor_mbps` is the default estimate (a third of the maximum).
     pub floor_measured: bool,
+    /// Shoe-shining as `calibrate` measured it (IBM Tape Thrashing: time accelerating,
+    /// decelerating or backhitching): seconds per GB written at full speed,
+    #[serde(default)]
+    pub thrash_full_per_gb: Option<f64>,
+    /// seconds per stop of a burst (the drive running dry, and starting again),
+    #[serde(default)]
+    pub thrash_per_stop: Option<f64>,
+    /// and seconds per GB paced at each rate of a sweep: (MB/s, s/GB).
+    #[serde(default)]
+    pub thrash_paced: Vec<(f64, f64)>,
+}
+
+impl DriveBench {
+    /// What an IBM LTO-8 half-height drive with LTO-7 media measured (2026-11-08), for drives
+    /// not calibrated yet: full speed 0.05 s per GB, a stop 4.5 s, paced 0.45-2.75 s per GB.
+    pub fn assumed() -> DriveBench {
+        DriveBench {
+            generation: String::new(),
+            max_write_mbps: 300.0,
+            read_mbps: 300.0,
+            floor_mbps: 66.0,
+            floor_measured: false,
+            thrash_full_per_gb: Some(0.05),
+            thrash_per_stop: Some(4.5),
+            thrash_paced: vec![
+                (66.0, 2.75),
+                (80.0, 1.28),
+                (100.0, 0.71),
+                (120.0, 0.84),
+                (140.0, 0.93),
+                (150.0, 0.45),
+                (155.0, 0.59),
+                (160.0, 1.27),
+                (180.0, 1.07),
+                (200.0, 2.28),
+                (220.0, 1.84),
+                (240.0, 1.31),
+                (260.0, 1.30),
+                (280.0, 0.88),
+                (300.0, 0.20),
+            ],
+        }
+    }
 }
 
 /// Filesystem a path lives on, from /proc/self/mountinfo (longest matching mount point).

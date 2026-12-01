@@ -101,6 +101,7 @@ fn drive_name(ctx: &Ctx, generation: Option<Generation>) -> Result<String> {
 
 fn scan(ctx: &Ctx) -> Result<()> {
     let started = now();
+    let known = ctx.cat.drives()?;
     let found = discover(ctx);
     // Drive bay -> (library id, element address), keyed by drive serial.
     let mut bays: Vec<(String, Option<String>, i64, i64)> = Vec::new();
@@ -179,6 +180,43 @@ fn scan(ctx: &Ctx) -> Result<()> {
         };
         let name = drive_name(ctx, generation)?;
         ctx.cat.upsert_drive(&row, &name)?;
+    }
+    // Drives this host cannot reach are known only by the serial their library reports, which
+    // is not always the same for the same drive (seen with an IBM 3573 after drives changed
+    // bays). One no bay reports any more, with a drive of the same model in the same library
+    // recorded after it and never used here, is taken to be that drive: it keeps its name.
+    // Others that no bay reports lose their bay.
+    let reported = |serial: &str| bays.iter().any(|(s, ..)| serial_matches(s, serial)) || seen.iter().any(|s| serial_matches(s, serial));
+    for old in known.iter().filter(|d| d.location.is_none() && d.state != "attached" && d.library_id.is_some() && !reported(&d.serial)) {
+        let mut newer = None;
+        for n in ctx.cat.drives()? {
+            if n.id > old.id
+                && n.location.is_none()
+                && n.state == "unattached"
+                && n.library_id == old.library_id
+                && n.product == old.product
+                && reported(&n.serial)
+                && ctx.cat.drive_stats(n.id, 1)?.is_empty()
+            {
+                newer = Some(n);
+                break;
+            }
+        }
+        match newer {
+            Some(n) => {
+                ctx.cat.merge_drive(old.id, n.id)?;
+                let msg = format!("reported with serial {} now (was {}); taken to be the same drive", n.serial, old.serial);
+                ctx.cat.log_event("hw", &old.name, &msg)?;
+                eprintln!("note: drive {} is {msg}", old.name);
+            }
+            None if old.element.is_none() && old.state == "offline" => {}
+            None => {
+                ctx.cat.set_drive_bay(old.id, old.library_id, None)?;
+                ctx.cat.set_drive_state(old.id, "offline")?;
+                ctx.cat.log_event("hw", &old.name, "reported by no library bay any more")?;
+                eprintln!("note: drive {} is reported by no library bay any more; marked offline", old.name);
+            }
+        }
     }
     for name in ctx.cat.mark_unseen_drives_offline(started)? {
         eprintln!("note: drive {name} was not found; marked offline");

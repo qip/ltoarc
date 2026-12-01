@@ -10,7 +10,7 @@ use ltoarc_catalog::{Catalog, DriveRow, LibraryRow, VolumeRow};
 use ltoarc_device::real::{RealChanger, RealDrive};
 use ltoarc_device::sim::SimWorld;
 use ltoarc_device::stats;
-use ltoarc_device::{drive_access, Access, Changer, Element, ElementType, Generation, Inventory, TapeDrive};
+use ltoarc_device::{drive_access, serial_matches, Access, Changer, Element, ElementType, Generation, Inventory, TapeDrive};
 use ltoarc_engine::hash::Profile;
 use serde::Deserialize;
 
@@ -35,6 +35,24 @@ struct Config {
     lock_dir: Option<PathBuf>,
     #[serde(default)]
     wear: Wear,
+    #[serde(default)]
+    backup: BackupDefaults,
+}
+
+/// How backups feed the drive and how much they buffer (`[backup]` in the config); the
+/// backup's own options override them.
+#[derive(Debug, Default, Clone, Deserialize)]
+pub struct BackupDefaults {
+    /// "bursts" (the default: full speed while the buffer holds data) or "paced" (the
+    /// source's rate, speed matching).
+    pub pace: Option<String>,
+    /// Memory buffer, e.g. "24GiB" (default: a quarter of free memory, up to 32 GiB).
+    pub buffer: Option<String>,
+    /// A folder on a fast drive (an SSD) to spool to while the drive stands between bursts,
+    /// for far longer bursts than memory holds.
+    pub spool: Option<PathBuf>,
+    /// How much of it to use, e.g. "500GiB" (default: half its free space).
+    pub spool_size: Option<String>,
 }
 
 /// Wear thresholds (`[wear]` in the config), checked by `ltoarc stats check`.
@@ -68,6 +86,7 @@ pub struct Ctx {
     /// Wait this long for a cartridge that is not in any library to be inserted.
     pub wait_tapes: Option<Duration>,
     pub wear: Wear,
+    pub backup: BackupDefaults,
     /// Global options to pass on to child ltoarc processes (jobs run their steps that way).
     pub child_args: Vec<std::ffi::OsString>,
 }
@@ -115,7 +134,7 @@ impl Ctx {
         let keys = keys.iter().chain(&cfg.keys).map(|p| ltoarc_engine::crypt::Key::load(p)).collect::<Result<_>>()?;
         let lock_dir = cfg.lock_dir.unwrap_or_else(|| PathBuf::from("/run/lock/ltoarc"));
         let leases = crate::lease::Leases::new(lock_dir, crate::lease::Priority::Interactive, "ltoarc");
-        Ok(Ctx { cat, catalog_path: catalog, sims, sim_only, profiles: cfg.hash, rates: cfg.rates, keys, leases, wait_tapes: None, wear: cfg.wear, child_args: Vec::new() })
+        Ok(Ctx { cat, catalog_path: catalog, sims, sim_only, profiles: cfg.hash, rates: cfg.rates, keys, leases, wait_tapes: None, wear: cfg.wear, backup: cfg.backup, child_args: Vec::new() })
     }
 
     /// The configured spec-sheet rates for a drive writing media of `generation`: one range
@@ -201,26 +220,71 @@ impl Ctx {
         (el.full && el.barcode.is_none()).then(|| el.clone())
     }
 
+    /// Read `lib`'s inventory, and bring the catalog's drive bays up to date with it.
+    pub fn inventory(&self, lib: &LibraryRow, changer: &mut dyn Changer) -> Result<Inventory> {
+        let inv = changer.inventory()?;
+        self.sync_bays(lib, &inv)?;
+        Ok(inv)
+    }
+
+    /// [`Ctx::inventory`] with a changer opened for it.
+    pub fn read_inventory(&self, lib: &LibraryRow) -> Result<Inventory> {
+        self.inventory(lib, &mut *self.open_changer(lib)?)
+    }
+
+    /// Libraries report the serial of the drive in each bay, so a drive moved to another bay
+    /// (or two drives swapped) is found where it is now, not where `hw scan` last saw it.
+    /// Drives the catalog puts in this library that no bay reports any more lose their bay.
+    pub fn sync_bays(&self, lib: &LibraryRow, inv: &Inventory) -> Result<()> {
+        if !reports_serials(inv) {
+            return Ok(());
+        }
+        for d in self.cat.drives()? {
+            let now = bay(&d, inv).map(i64::from);
+            let here = now.is_some();
+            if (here && (d.library_id != Some(lib.id) || d.element != now)) || (!here && d.library_id == Some(lib.id) && d.element.is_some()) {
+                let was = match (d.library_id, d.element) {
+                    (Some(l), Some(e)) if l == lib.id => lib.element_name(e),
+                    (Some(l), Some(e)) => match self.cat.library_by_id(l)? {
+                        Some(o) => format!("{} {}", o.name, o.element_name(e)),
+                        None => "another library".into(),
+                    },
+                    _ => "no bay".into(),
+                };
+                let (lib_id, msg) = match now {
+                    Some(e) => (Some(lib.id), format!("in {} {} (the catalog had {was})", lib.name, lib.element_name(e))),
+                    None => (d.library_id, format!("no longer in {} (the catalog had {was})", lib.name)),
+                };
+                self.cat.set_drive_bay(d.id, lib_id, now)?;
+                self.cat.log_event("hw", &d.name, &msg)?;
+                crate::note!("note: drive {} is {msg}", d.name);
+            }
+        }
+        Ok(())
+    }
+
     /// Find which drive (if any) holds a cartridge, according to the library inventory.
     pub fn drive_holding(&self, barcode: &str) -> Result<Option<(DriveRow, LibraryRow)>> {
         let v = self.volume(barcode)?;
         let Some(lib) = v.library_id.and_then(|id| self.cat.library_by_id(id).ok().flatten()) else { return Ok(None) };
-        let inv = self.open_changer(&lib)?.inventory()?;
+        let inv = self.read_inventory(&lib)?;
         let Some(el) = self.find_element(&v, &inv) else { return Ok(None) };
         if el.kind != ElementType::DataTransfer {
             return Ok(None);
         }
-        let drive = self.cat.drives()?.into_iter().find(|d| d.library_id == Some(lib.id) && d.element == Some(el.address as i64));
+        let drive = self.cat.drives()?.into_iter().find(|d| d.library_id == Some(lib.id) && bay(d, &inv) == Some(el.address));
         Ok(drive.map(|d| (d, lib)))
     }
 
-    /// Attached drives in library `lib_id` that can write `v`.
+    /// Attached drives in library `lib_id` that can write `v`, in the order to use them.
     pub fn writers(&self, lib_id: i64, v: &VolumeRow) -> Result<Vec<DriveRow>> {
-        Ok(self
+        let mut w: Vec<DriveRow> = self
             .attached_drives()?
             .into_iter()
             .filter(|d| d.library_id == Some(lib_id) && access(d, v) == Access::ReadWrite)
-            .collect())
+            .collect();
+        w.sort_by_key(|d| (rank(d, v), d.name.clone()));
+        Ok(w)
     }
 
     /// Pick a drive for a cartridge: the named one, or an attached drive in the same library
@@ -245,7 +309,7 @@ impl Ctx {
             }
             return Ok(d);
         }
-        let free = |d: &DriveRow| d.element.and_then(|e| inv.element(e as u16)).is_some_and(|e| !e.full);
+        let free = |d: &DriveRow| bay(d, inv).and_then(|e| inv.element(e)).is_some_and(|e| !e.full);
         let mut cands: Vec<DriveRow> = self
             .attached_drives()?
             .into_iter()
@@ -263,7 +327,11 @@ impl Ctx {
             let tail = if elsewhere.is_empty() { "" } else { " is not reachable from this host" };
             bail!("no attached drive in {} can use {} media{hint}{tail}", lib.name, opt(&v.generation));
         }
-        cands.sort_by_key(|d| (access(d) != Access::ReadWrite, d.name.clone()));
+        cands.retain(|d| bay(d, inv).is_some());
+        if cands.is_empty() {
+            bail!("no drive that can use {} reports a bay in {}; run `ltoarc hw scan`", v.barcode, lib.name);
+        }
+        cands.sort_by_key(|d| (access(d) != Access::ReadWrite, rank(d, v), d.name.clone()));
         // An empty drive no other process uses, else one holding a cartridge that goes back to
         // a slot, else wait for one to come free.
         for d in cands.iter().filter(|d| free(d)).chain(cands.iter().filter(|d| !free(d))) {
@@ -312,8 +380,49 @@ pub fn usable(v: &VolumeRow, overwrite: bool) -> bool {
 }
 
 /// Media generation of a cartridge: as recorded, else from its barcode's media identifier.
+/// A blank LTO-7 cartridge whose name says M8 counts as M8 (see [`wants_m8`]).
 pub fn media_generation(v: &VolumeRow) -> Option<Generation> {
+    if wants_m8(v) {
+        return Some(Generation::M8);
+    }
     v.generation.as_deref().and_then(|g| g.parse().ok()).or_else(|| ltoarc_device::parse_barcode(&v.barcode).generation)
+}
+
+/// Whether cartridge `v` is to be an M8 (LTO-7 Type M): recorded so, or named with the M8
+/// media identifier (by its barcode, or by hand) while it is still unwritten and recorded as
+/// nothing else than LTO-7 (a blank LTO-7 cartridge reads as LTO-7 until it is formatted as
+/// M8). The planner and the writer both go by this, so a cartridge planned at 9 TB is never
+/// written as a 6 TB LTO-7: that cannot be undone.
+pub fn wants_m8(v: &VolumeRow) -> bool {
+    let recorded = v.generation.as_deref().and_then(|g| g.parse::<Generation>().ok());
+    recorded == Some(Generation::M8)
+        || (v.uuid.is_none()
+            && matches!(recorded, None | Some(Generation::Lto7))
+            && ltoarc_device::parse_barcode(&v.barcode).generation == Some(Generation::M8))
+}
+
+/// Order of drives for cartridge `v`: the oldest drive that can do it first, keeping newer
+/// drives free for cartridges only they can use (an LTO-6 cartridge takes the LTO-6 drive,
+/// leaving the LTO-7 one). A cartridge of unknown generation (6-character barcode, never
+/// loaded) takes the newest first: it can use the most generations.
+fn rank(d: &DriveRow, v: &VolumeRow) -> i32 {
+    let g = d.generation.as_deref().and_then(|g| g.parse::<Generation>().ok()).map_or(i32::MAX, |g| g as i32);
+    if media_generation(v).is_none() { -g } else { g }
+}
+
+/// Whether the library reports which drive is in its bays (DVCID serials).
+fn reports_serials(inv: &Inventory) -> bool {
+    inv.of(ElementType::DataTransfer).any(|e| e.drive_serial.is_some())
+}
+
+/// The bay drive `d` is in, by the drive serials `inv` reports; a library that reports none
+/// leaves the bay the catalog recorded. None: the drive is in no bay of that library.
+pub fn bay(d: &DriveRow, inv: &Inventory) -> Option<u16> {
+    if reports_serials(inv) {
+        inv.of(ElementType::DataTransfer).find(|e| e.drive_serial.as_deref().is_some_and(|s| serial_matches(s, &d.serial))).map(|e| e.address)
+    } else {
+        d.element.and_then(|e| inv.element(e as u16)).filter(|e| e.kind == ElementType::DataTransfer).map(|e| e.address)
+    }
 }
 
 /// What drive `d` can do with cartridge `v` (unknown generations are assumed to work).

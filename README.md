@@ -227,6 +227,14 @@ The simulator runs every command against simulated libraries, drives and cartrid
 - **The catalog** (SQLite) holds the libraries, drives, cartridges, sessions, the path tree,
   file versions, their hashes, chunks and placements (copy, cartridge, block, offset). It is the
   primary index.
+- **Catalog size:**
+  - It grows with the file versions and data still on tape, not with time: about 200 bytes
+    per file version plus its xattrs, 60 bytes per new path, and 10 MB per TB of data.
+  - Expired sessions keep their rows until their cartridge is reused, so they stay
+    restorable.
+  - The write-ahead log next to it shrinks back to 64 MB after each checkpoint.
+  - A catalog from an earlier build is converted to a smaller layout once, the first time a
+    new build opens it: about a minute and a half per GB. Do it while no backup runs.
 - **Every cartridge describes itself:**
   - the label (block 0);
   - a bootstrap file: a tar archive with the ltoarc binary (from a release build),
@@ -244,12 +252,40 @@ The on-tape format is specified in [`docs/FORMAT.md`](docs/FORMAT.md).
 
 ### Cartridges and tape sets
 
-- **Registering.** `tape register` reads library inventories and records every barcode. A
-  cartridge whose barcode the library cannot read is registered by slot, under a name of your
-  choice: `tape register --slot 4 --name SPARE01`.
+- **Registering.** `tape register` reads library inventories and records every barcode.
+- **Cartridges without a readable barcode** are named by hand where they are, in a slot or an
+  I/E slot: `tape register --slot 4 --name SPARE01`, `--slot ie1`, or by clicking the cartridge
+  on the web interface's Library page. ltoarc then tracks them by their place.
+- **Generation without a media identifier.** Libraries that report 6-character barcodes
+  (MF2670, not MF2670L8) do not say the generation, so such a cartridge counts as size unknown
+  and goes to the newest drive until it is first loaded. `tape generation LTO-8 MF2670 MH7973`,
+  or Set generation… on its page, records it beforehand.
+  - Only for cartridges not written yet, and not against what the barcode or a drive said.
+  - On load, what the drive reports wins (with a note when it differs).
+  - Switching the library to 8-character labels instead changes the barcodes: the catalog
+    would see new cartridges.
+- **Renaming** one named by hand: `tape rename OLD NEW`, or Rename… on its page in the web
+  interface. Its sessions, place and history go with it. Its ltoarc label and cartridge memory
+  keep the old name, and tape sets that named it (jobs, ranges) no longer include it; the web
+  interface warns about both for a cartridge that holds data.
+- **Lost track of one?** Name it again where it is: the catalog records it there, sessions and
+  all. A cartridge the robot moved without the catalog being told (a crash or power cut
+  half-way) is found by the next inventory, from where the library says it came from.
+- **Putting back.** `backup`, `copy`, `verify` and `restore` put the cartridges they used back in
+  their slots when they are done (`--keep-loaded` leaves them in the drives). After a failure
+  they stay, for a look or `tape recover`.
 - **Labelling.** Blank cartridges are labelled when a backup reaches them, or ahead of time
   with `tape init`. `tape init --m8` formats a new LTO-7 cartridge as Type M (9 TB) in an LTO-8
   drive; this cannot be undone.
+- **Can it still be an M8?** Only the LTO-8 drive knows: it takes an LTO-7 cartridge as M8
+  only if it counts it as new, by rules that are not published (one that was only
+  initialized may still qualify, one with real use does not). `tape m8-test` asks the drive
+  without writing anything, and records the answer with the cartridge's loads and amount
+  written in its events. On the web page: **Test M8…** on the cartridge.
+- **M8 by name.** A blank cartridge recorded as M8 (a barcode ending in `M8`, or named by hand
+  with generation `LTO-7 M8`) is formatted as M8 before anything is written to it, by a backup
+  or `tape init`. If it cannot be (not a new LTO-7 cartridge, or no LTO-8 drive), nothing is
+  written and the command stops: written as a plain LTO-7, it could never become M8.
 - **Moving.** `tape move` puts cartridges in other slots, one at a time or several at once
   (cartridges that change places go through a free slot). `ie` sends one to an I/E slot to be
   taken out.
@@ -265,13 +301,15 @@ The on-tape format is specified in [`docs/FORMAT.md`](docs/FORMAT.md).
 | `DC8001L8..DC8020L8` | that range, LTO-8 cartridges only |
 | `DC8001..DC8020` | that range, any generation: a set may mix generations and libraries |
 | `DC8001L8..DC8020` | that range, preferring L8 where a number exists in several generations |
-| `DC8001..` or `DC8001L8..` | from DC8001 to the highest registered number of the series, any generation (the second prefers L8) |
+| `DC8001..` or `DC8001L8..` | DC8001, DC8002, ... up to the first number that is not registered, any generation (the second prefers L8) |
 
-- **Gaps:** numbers of a range that are not registered are skipped.
-- **Open ranges take every generation of the series,** so a session or job carries on onto
-  cartridges of other generations as they are added: `DC6001L6..` also takes DC7001L7 and
-  DC8001L8 once they are registered. To keep a set to one generation, close the range with its
-  media type: `DC6001L6..DC6999L6`.
+- **Gaps:** numbers of a closed range that are not registered are skipped.
+- **Open ranges stop at the first gap:** with DC1001 and DC1003 registered but no DC1002,
+  `DC1001..` is DC1001 alone. Join separate runs with a list: `DC1001..,DC8001..`.
+- **Open ranges take every generation,** so a session or job carries on as the next numbers are
+  registered, whatever their media type: `DC6001L6..` reaching DC6020L6 also takes DC6021L7
+  once it is registered. To keep a set to one generation, close the range with its media type:
+  `DC6001L6..DC6999L6`.
 - **Ambiguous numbers:** when a number is registered in several generations and the range does
   not say which to prefer, ltoarc asks, or stops when not run from a terminal.
 - **Order:** a session appends to the first cartridge of the set that has room, and continues on
@@ -662,20 +700,37 @@ Jobs live in `~/.config/ltoarc/jobs.toml` (all keys in [jobs.toml](#jobstoml)):
 | Page | What it shows and does |
 |---|---|
 | Overview | drives (holder, waiters, cleaning), archive totals, what runs now with its progress, recent runs and sessions |
-| Library | each library as it looks; drag cartridges to move them, onto a drive to load them |
-| Cartridges | state, place, use, sessions, last write and verification, remaining life; per cartridge, its sessions and wear history, with Verify, Copy, Load, Unload and Move |
+| Library | each library as it looks; drag cartridges to move them, onto a drive to load them; click a cartridge without barcode to name it |
+| Cartridges | state, place, use, sessions, last write and verification, remaining life; per cartridge, its sessions and wear history, with Verify, Copy, Load, Unload, Move and (for cartridges without barcode) Rename |
 | Sessions | each session with the rate its drive was matched at and the pauses it reported; tick sessions to copy them |
-| Browse | the archive as of any time or session: versions, hashes, places on tape and xattrs of each file; restore a selection |
+| Browse | the archive as of any time or session: when each file and folder was last backed up, by which session, on which cartridges; versions, hashes, places on tape and xattrs of each file; About this folder (its sessions and cartridges); restore a selection |
 | Jobs, Activity | jobs with their schedules and runs, Run now, and the live log of every run |
 
 ![A cartridge's page: capacity, use, sessions on it and wear history](docs/images/cartridge.png)
 
 - **Tasks** started from the pages run as child `ltoarc` commands that the daemon tracks. Each
   is recorded as a run of a pseudo-job (`@restore`, `@verify`, `@backup`, `@copy`, `@load`,
-  `@unload`, `@move`, `@inventory`, `@check`, `@clean`), with its log.
+  `@unload`, `@move`, `@inventory`, `@name`, `@rename`, `@check`, `@clean`), with its log.
+- **Browsing large folders:** a folder's last backup and its summary (About this folder) mean
+  reading everything under it, so they never hold up a running backup or the rest of the page:
+  - **Listing first:** the listing shows at once, and folders' dates fill in after.
+  - **Kept apart:** these requests use a read-only catalog connection of their own, in a thread
+    at low CPU and I/O priority. Backups run as processes of their own and write through
+    SQLite's WAL, which readers never block.
+  - **One at a time:** only one such request runs at once, so the other web workers (and Stop)
+    stay free. The page waits for its turn.
+  - **Time limit:** each stops after 20 s with a message to open a smaller folder. Cartridges
+    in a listing are left out if looking them up takes over 2 s.
+  - **Links:** `#/browse?path=…&about=1` opens a folder with its summary.
 - **Restores** write to a directory on the daemon's host, as the daemon's user.
 - **Stop** ends a task or job run with everything it started. A stopped backup leaves its
-  session partial, to be resumed.
+  session partial, to be resumed. A stop that comes while the robot moves a cartridge waits
+  until the cartridge is in place and recorded.
+- **Backups:** Back up… has two plan options. "Only show the plan" (ticked by default) writes
+  nothing. "Scan the sources first" (`--plan scan`) reads file sizes before writing, so the
+  backup shows a percentage and ETA.
+- **Back up for real:** a finished plan's page offers the backup again with the same settings
+  and the plan unticked. Other backup runs offer Run again.
 - **Copying sessions:** Copy (on a cartridge's page, or for the sessions ticked on the Sessions
   page) lists the sessions and lets you choose. A partial session is ticked only when it holds
   something no later session has. "Only show the plan" is ticked by default.
@@ -691,6 +746,8 @@ the outer edges, four cartridges to a row from front to back.
   than fit, is shown as a plain grid.
 - **Rearranging:** drag a cartridge to another slot (onto another cartridge to swap them); the
   planned moves are listed above the map and run as one `tape move` task, or are discarded.
+- **Scan hardware** (Library and Activity pages) runs `hw scan`: after adding, moving or
+  swapping drives. It refuses while a drive is in use.
 
 **Security:**
 
@@ -706,6 +763,12 @@ the outer edges, four cartridges to a row from front to back.
   job.
 - **Waiting.** When no drive is free, a process waits and says who holds the drive. Restores
   and mount reads go first, then backups and copies, then verification.
+- **Which drive.** An empty drive in the cartridge's library that can write it (for reads,
+  read it), the oldest generation first: an LTO-6 cartridge takes the LTO-6 drive and leaves
+  the LTO-7 one free. A cartridge whose generation is not known yet (a 6-character barcode,
+  never loaded) takes the newest drive.
+- **Drive bays** are matched by the drive serials the library reports, at every inventory, so
+  drives moved or swapped between bays are found without `hw scan`.
 - **Changer moves** are serialized per library.
 - **Missing cartridges.** With `--wait-tapes 2h`, a cartridge that is in no library is asked for
   (and notified), and waited for until it appears in any library.
@@ -719,23 +782,89 @@ the outer edges, four cartridges to a row from front to back.
 
 **Writing:**
 
-- A ring buffer (`--buffer`, default 8 GiB or a quarter of free memory) sits in front of a
-  writer thread.
-- **The writer feeds the drive at a steady rate**, so the tape speed-matches instead of
-  stopping:
-  - **Burst start:** a burst starts when the buffer is 90% full. Its rate comes from the
-    source's rate over the last 8 s, kept within the drive's range and out of its gap.
-  - **During a burst** the rate only goes down, when the buffer drains toward empty. It goes up
-    only after the buffer has stayed full for a minute.
+- **Bursts at full speed, by default.** The drive writes as fast as it takes data while the
+  buffer holds any, stops when it runs dry, and starts again once the buffer is nearly full
+  (95%), or as soon as the source alone keeps up with the drive.
+- **Why:** shoe-shining is the tape accelerating, decelerating or backhitching, which the drive
+  counts as *thrashing*. Measured on an IBM LTO-8 half-height drive with LTO-7 media:
+
+  | Written | Thrashing |
+  |---|---|
+  | at full speed | 0.05 s per GB |
+  | in bursts: each stop | 4.5 s |
+  | in bursts, 8 GiB buffer | about 0.6 s per GB |
+  | in bursts, 32 GiB buffer | about 0.2 s per GB |
+  | paced at 150–155 MB/s | 0.45–0.6 s per GB |
+  | paced at 66–140 MB/s | 0.7–2.8 s per GB |
+  | paced in its gap (160–280 MB/s) | 1–2.3 s per GB |
+
+  Below its top speed the drive always picked a speed a little above the feed and ran dry
+  now and then, so speed matching never ran clean on it. Only at its top speed does it take
+  more than it can write without stopping.
+- **The buffer:** memory (`--buffer`, default a quarter of free memory, up to 32 GiB), and
+  optionally a spool folder on a fast drive (`--spool DIR`, `--spool-size SIZE`, default half
+  its free space; `--no-spool`). A stop carries a buffer-full: with a 400 GB spool, one stop
+  per 400 GB.
+- **Memory given back:** when other programs on the host need memory during a session, the
+  buffer gets smaller instead of the host swapping:
+  - **Short of memory:** the buffer may only grow while MemAvailable stays above 3% of total
+    memory (512 MiB to 4 GiB). If another program takes memory, the buffer is cut by that much.
+  - **Swapping:** more than 4 MiB/s swapped out for 2 s cuts it by a quarter, every 2 s while
+    it lasts.
+  - **Limits:** never below 256 MiB. The drive keeps writing what is buffered, so bursts get
+    shorter but nothing stalls. A spool takes what memory no longer holds.
+  - **Freed memory:** while memory is tight, blocks the drive has written are handed back to
+    the system at once.
+  - **Growing back:** after a minute with memory plentiful, the buffer grows back by an eighth
+    every 30 s, up to its full size.
+  - **What you see:** each change is a line in the session's log (`buffer cut to 12.4 GB:
+    memory is short (1.2 GB available)`), and the report sums them up.
+- **The spool** is only filled while the drive stands between bursts, so a source faster than
+  the drive never passes through it. Blocks come back in order, read ahead of the drive by a
+  thread of their own, and its files go as soon as they are written.
+- **The spool's drive** has to write at least as fast as the source, and read faster than the
+  tape drive's full speed: in practice NVMe. A DRAM-less SATA SSD tried here wrote only about
+  60 MB/s once its cache had filled, which held a 150 MB/s source back while it spooled, and
+  read back at about 215 MB/s, below an LTO-8's 300: the drive slowed down and thrashed.
+- **Defaults:** `[backup]` in the config (`pace`, `buffer`, `spool`, `spool_size`); a job can
+  set the same keys.
+- **The web interface's backup dialog** has a memory slider (installed and free memory shown),
+  the spool folder, and a calculator: the shoe-shining of bursts and of pacing for a data size
+  and source rate, from the drive's `calibrate` figures.
+- **`--pace paced`** feeds the drive at the source's rate instead, so the tape speed-matches:
+  - **Burst start:** a burst starts when the buffer is 90% full. Its rate comes from what the
+    source delivered running free (else over the last 8 s), kept within the drive's range and
+    out of its gap.
+  - **Measuring the source:** once the source fills the buffer, it waits until the drive has
+    taken a band of it, then refills it running free. That shows what it can deliver, which a
+    full buffer otherwise hides. The band is sized so that a refill takes about 15 s at the
+    source's last measured rate, 5–25% of the buffer.
+  - **Up:** once 15 s of free running measure the source at least 10% above the paced rate,
+    the rate goes to just under that (97%) in one step, at most every 30 s.
+  - **Down:** a slower source is only watched while the buffer is at least half full; the buffer
+    absorbs its dips. Below half, if the source is still slower, the rate steps down to just
+    under the source's average since the buffer was nearly full, and further only if the buffer
+    keeps falling. Below 10%, it steps down at once.
   - **Why so few changes:** on a real LTO-8, a constant rate wrote without a pause even when the
-    source swung between 280 and 70 MB/s, while a rate jumping up during a burst cost dozens of
-    pauses.
+    source swung between 280 and 70 MB/s, while a rate drifting into the drive's gap cost dozens
+    of pauses.
+  - **In the log:** each change is a line with its reason, e.g. `pace 155 → 300 MB/s: the
+    source ran free at 412 MB/s (15 s measured)`. The progress line adds `source up to 412
+    MB/s` once the source has been measured.
   - **A source slower than the drive's slowest speed** runs the buffer dry now and then; each
     burst is then as long as the buffer allows.
-- `--pace off` writes in bursts as fast as possible instead.
 
-**Reading** (restore, verify, the reading drive of a copy) is paced the same way in mirror. A
-full read-ahead buffer stops the drive until it is down to 10%.
+**Reading** (restore, verify, mount fetches, the reading drive of a copy) is paced the same way
+in mirror:
+
+- A consumer that empties the read-ahead waits for a band, then takes it running free. A
+  slower one is watched until the read-ahead is half full.
+- Only a consumer taking data that is already buffered counts as running free. One waiting on
+  the drive only shows the drive's own rate.
+- A new stretch of tape starts at the consumer's measured free rate, else at full speed.
+- What was learnt about the consumer carries over from one stretch of tape to the next.
+- A full read-ahead stops the drive until it is down to 10%.
+- The report lists each change of the read rate.
 
 **Progress.** On a terminal a backup shows a progress bar; in logs, a line every 10 s:
 
@@ -762,18 +891,47 @@ writing LTO-7 media at a constant paced rate:
 
 - **With two ranges configured,** the writer never paces inside the gap. A source in the gap is
   written at the gap's lower edge, and waits a little.
-- **Full speed** is used when the source measures at the top range at the start of a burst, or
-  after the buffer has stayed full for five minutes.
+- **The top range is paced at its top speed only.** A source that measures at about 290 MB/s
+  or more running free is written at 300; a step down from there goes below the gap.
+- **Why only the top speed:** over two minutes instead of 30 s, on the same drive and media
+  (2026-11-08):
+
+  | Fed at (MB/s) | 280 | 290 | 300 | as fast as it takes |
+  |---|---|---|---|---|
+  | Written (MB/s) | 213 | 248 | 284–291 | 298 |
+  | Write cycles | 10 | 9 | 4–5 | 13 |
+  | Time stopped | 33 s | 22 s | 7–10 s | 34 s |
+  | Pauses | 129 | 125 | 107–125 | 929 |
+
 - **Mapping the ranges:** `ltoarc calibrate --tape BC --sweep 30s --yes` writes for 30 s at each
   rate from the top speed down, from a standstill each time, reads the drive's own pause count,
-  and prints the `[rates]` lines. The test data is removed afterwards.
+  and prints the `[rates]` lines. The test data is removed afterwards. A step that short can
+  miss a drive that runs slightly faster than it is fed: its buffer, full at the start, takes
+  longer than that to run dry.
 
 **What the reports mean.** After every backup, restore, verify, copy and online-mount fetch,
-ltoarc prints the rate it paced the drive at, and what the drive itself counted (IBM log page
-37h):
+ltoarc prints the rate it paced the drive at, and what the drive itself counted, in IBM's terms
+(LTO SCSI Reference GA32-0928, log pages 37h, 33h and 34h):
 
-- **writing:** pauses (the drive's buffer ran dry), time stopped, write cycles, speed changes;
-- **reading:** stops, i.e. tape restarts beyond one per locate.
+- **Thrashing:** time the tape spent accelerating, decelerating or backhitching, and its share
+  of the time writing (or reading). This is shoe-shining, the figure to keep low.
+- **Tape efficiency:** the share of that time the tape was usefully moving.
+- **Contradicting ratios:** when thrashing and efficiency together come to well over the time
+  (more than 110%), they cannot both be true, and the report says "thrashing not shown".
+  - Seen reading on an LTO-8 half-height drive: a verify streamed at 301 MB/s with no stops
+    and efficiency near 100%, yet the read thrashing ratio counted 98% of the time.
+  - Over shorter reads the ratio moved by none or by all of the time, streaming either way.
+  - Write-side figures agreed with what was heard and measured.
+- **Error recovery retries:** each a backhitch and retry.
+- **Host held off** (what IBM calls write and read *pauses*): times the drive made ltoarc wait,
+  its buffer full while writing (empty while reading), and for how long. That is flow control:
+  the tape keeps moving. A drive fed faster than it writes holds the host off all the time.
+- **Write cycles, wrap changes, speed changes** (and speed changes the drive was forced into).
+- **Reading:** also stops, i.e. tape restarts beyond one per locate.
+
+Reports from before 2026-11-08 called the host held off "pauses (the drive's buffer ran dry)"
+and showed "speed changes" from what IBM calls Speed Forced; the web interface shows the old
+figures under their right names.
 
 **Measured** on an IBM LTO-8 drive with LTO-7 media:
 
@@ -841,6 +999,7 @@ round trips.
 | `[rates."DRIVE"]` | spec-sheet rate ranges per media generation ([Performance](#performance-and-drive-pacing)) |
 | `[hash.NAME]` | hash profiles: `kind` (`content` or `fingerprint`), `algo`, `xattr`, `meta_xattr`, `command` ([Hashes](#hashes-fingerprints-and-xattrs)) |
 | `[wear]` | `tape_min_life_percent` (default 10), `tape_max_loads`, `tape_max_unrecovered_errors`, `drive_clean_after_head_hours` |
+| `[backup]` | `pace` (`bursts`, the default, or `paced`), `buffer` (e.g. `"24GiB"`), `spool` (a folder on an SSD), `spool_size` (e.g. `"500GiB"`) ([Performance](#performance-and-drive-pacing)) |
 
 ### jobs.toml
 
@@ -870,7 +1029,7 @@ round trips.
 | Kind | Keys |
 |---|---|
 | all | `kind` (`backup`, the default, `scrub`, `check` or `copy`); `schedule` (cron; without one, the job runs only when asked); `pre`, `post` (hooks); `args` (extra options for the step) |
-| backup | `sources`, `tape` (required), `tape2`, `level`, `full_every`; `map`, `streams`, `settle`; `keep_fulls`, `keep`, `prune_copies`, `delete_source`; `overwrite` |
+| backup | `sources`, `tape` (required), `tape2`, `level`, `full_every`; `map`, `streams`, `settle`; `keep_fulls`, `keep`, `prune_copies`, `delete_source`; `overwrite`; `pace`, `buffer`, `spool`, `spool_size` |
 | scrub | `tapes` (default: all holding sessions), `per_run` (default 1), `older_than` (default `90d`) |
 | check | `retire`, `clean` |
 | copy | `from`, `to`, `from_source`, `overwrite` |
@@ -936,7 +1095,7 @@ Libraries and drives.
 
 | Command | Meaning |
 |---|---|
-| `hw scan` | discover drives and libraries (SCSI generic devices and `--sim` worlds) |
+| `hw scan` | discover drives and libraries (SCSI generic devices and `--sim` worlds). Which bay a drive is in is also re-read from the library's drive serials at every inventory, so swapped drives are found without a scan |
 | `hw list` | show recorded libraries and drives |
 | `hw rename drive\|library OLD NEW` | rename a drive or library |
 | `hw clean DRIVE [--with BARCODE]` | clean a drive with a cleaning cartridge from its library (default: the first one in a slot) |
@@ -950,8 +1109,8 @@ Cartridges.
 | Option | Meaning |
 |---|---|
 | `--library NAME` | only this library (name or serial) |
-| `--slot N --name NAME` | record the cartridge in storage slot N (1-based), whose barcode the library cannot read, under NAME (written to its cartridge memory) |
-| `--generation GEN` | that cartridge's generation, e.g. `LTO-7` (otherwise learned on load) |
+| `--slot PLACE --name NAME` | record the cartridge at PLACE, a storage slot (1-based) or an I/E slot (`ie1`), whose barcode the library cannot read, under NAME (up to 32 letters, digits, `-`, `_`, `.`; written to its cartridge memory). A NAME the catalog already has for a cartridge without barcode records that one there |
+| `--generation GEN` | that cartridge's generation, e.g. `LTO-7` (otherwise learned on load). `"LTO-7 M8"` for a new LTO-7 cartridge to use as M8: it is formatted as M8 when first written, by a backup or `tape init` |
 
 **`tape unregister BARCODE`** removes a cartridge from the catalog. A barcoded cartridge still
 in a library comes back with the next `tape register`.
@@ -960,6 +1119,16 @@ in a library comes back with the next `tape register`.
 |---|---|
 | `--force` | also when it holds sessions: those held only on it are forgotten |
 | `--yes` | do not ask |
+
+**`tape rename OLD NEW`** renames a cartridge named by hand (one whose barcode the library cannot
+read). Its sessions, place, events and last verify go with it; its ltoarc label and cartridge
+memory keep the old name (the catalog knows it by its volume UUID). Tape sets that named it
+under the old name no longer include it. Refused while another command uses the drive it is in.
+
+**`tape generation GEN BARCODE...`** records the generation of cartridges whose barcode does not
+say it (6-character labels, or named by hand), e.g. `tape generation LTO-8 MF2670 MH7973`.
+Refused for a cartridge already written, one a drive has reported otherwise on load, or one
+whose barcode says another generation. `"LTO-7 M8"`: a new LTO-7 cartridge to format as M8.
 
 **`tape list`** lists recorded cartridges.
 
@@ -987,13 +1156,27 @@ or `ieN`.
 **`tape info [BARCODE] [--drive NAME]`** shows what is known about a cartridge, and reads its
 cartridge memory and label if it is loaded. With `--drive`, whatever is in that drive.
 
+**`tape m8-test BARCODE`** asks an LTO-8 drive whether an LTO-7 cartridge is still new enough
+to become an M8 (9 TB). Nothing is written to it:
+
+- The drive's preferred cartridge type (IBM mode page 30h/44h) is set to M8 for the question,
+  then set back.
+- The answer, with the cartridge's loads, initializations and amount written, goes to its
+  events.
+- A cartridge the test loads goes back to its slot afterwards; one already in a drive stays.
+
+| Option | Meaning |
+|---|---|
+| `--drive NAME` | LTO-8 drive to use (default: the one it is in, else a free one) |
+| `--keep-loaded` | leave a cartridge the test loaded in the drive |
+
 **`tape init BARCODE`** writes the ltoarc label and cartridge memory attributes. Dry run without
 `--yes`.
 
 | Option | Meaning |
 |---|---|
 | `--pool NAME` | pool recorded on the cartridge |
-| `--m8` | format a new LTO-7 cartridge as Type M (9 TB) first; irreversible, LTO-8 drives only |
+| `--m8` | format an LTO-7 cartridge as Type M (9 TB) first, if the drive counts it as new (see `tape m8-test`); irreversible, LTO-8 drives only |
 | `--force` | overwrite a cartridge that already holds data (its sessions are forgotten) |
 | `--drive NAME` | drive to use |
 | `--yes` | actually do it |
@@ -1039,6 +1222,7 @@ Backs up files and directories as one session.
 | `--overwrite` | start each cartridge afresh instead of appending; lists what would be lost and asks |
 | `--yes` | do not ask (for `--overwrite`) |
 | `--dry-run` | show which cartridges the session would use, and whether they suffice, then stop |
+| `--keep-loaded` | leave the cartridges in the drives when done (default: each goes back to its slot) |
 
 **What:**
 
@@ -1079,9 +1263,12 @@ Backs up files and directories as one session.
 | `--chunk-size SIZE` | chunk size (default 16MiB) |
 | `--pack-max SIZE` | files up to this size are packed together (default 1MiB) |
 | `--workers N` | small-file reader threads (default 8) |
-| `--buffer SIZE` | memory buffer before the drive (default 8GiB or a quarter of free memory) |
+| `--buffer SIZE` | memory buffer before the drive (default `[backup] buffer`, else a quarter of free memory up to 32GiB) |
+| `--spool DIR` | also buffer in this folder on a fast drive while the drive stands between bursts (default `[backup] spool`) |
+| `--spool-size SIZE` | how much of the spool folder to use (default half its free space) |
+| `--no-spool` | no spool, even if the config sets one |
 | `--read-limit RATE` | read sources at most this fast, e.g. `200MB` |
-| `--pace MODE` | `auto`/`on` (steady feed, default) or `off` (bursts) |
+| `--pace MODE` | `bursts` (default: full speed, stopping when the buffer runs dry) or `paced` (the source's rate, speed matching) |
 
 ### `ltoarc copy`
 
@@ -1099,7 +1286,7 @@ Makes another copy of sessions already on tape, or from the source disks.
 | `--pool NAME` | pool recorded on destination cartridges labelled on the way |
 | `--buffer SIZE` | destination buffer |
 | `--no-pace` | read the source at full speed in bursts |
-| `--overwrite`, `--yes`, `--dry-run` | as for `backup` |
+| `--overwrite`, `--yes`, `--dry-run`, `--keep-loaded` | as for `backup` |
 
 ### `ltoarc sessions`
 
@@ -1168,6 +1355,7 @@ Restores archived paths, each with everything below it.
 | `--dry-run` | show what would be read from which cartridges, and stop |
 | `--buffer SIZE` | read-ahead memory (default 2GiB or a quarter of free memory) |
 | `--no-pace` | read at full speed in bursts |
+| `--keep-loaded` | leave the cartridges in the drives when done (default: each goes back to its slot) |
 
 ### `ltoarc mount`
 
@@ -1190,17 +1378,28 @@ detached. CATALOG is a path, or `ltoarc` for the default; the options are `offli
 
 ### `ltoarc verify`
 
-    ltoarc verify BARCODE [--drive NAME] [--no-pace]
+    ltoarc verify BARCODE [--drive NAME] [--no-pace] [--keep-loaded]
 
 Reads a cartridge back and checks every chunk and file hash against the catalog. `--no-pace`
-reads at full speed in bursts.
+reads at full speed in bursts; `--keep-loaded` leaves the cartridge in the drive (by default it
+goes back to its slot).
+
+- **Progress:** as a backup shows it, a bar on a terminal and a line every 10 s in logs (files
+  checked, data read of what the cartridge's sessions hold, the drive's rate, the read-ahead's
+  fill). The web interface shows it on the run's page.
+- **The report** ends with what the drive counted: stops, thrashing, the host held off, wrap
+  and speed changes, error recovery retries. The latest verify's figures are kept and shown on
+  the cartridge's page in the web interface.
 
 ### `ltoarc calibrate`
 
     ltoarc calibrate --tape BARCODE [OPTIONS] --yes
 
-Measures a drive's write and read speed on an ltoarc cartridge. The test data is appended after
-the end of data and removed afterwards. Dry run without `--yes`.
+Measures a drive's write and read speed on an ltoarc cartridge, and its shoe-shining: seconds
+of thrashing per GB at full speed, per stop of a burst (three 2 GiB bursts with the drive
+running dry between them) and, with `--sweep`, per GB at each paced rate. These figures are kept
+for the web interface's buffer calculator. The test data is appended after the end of data and
+removed afterwards. Dry run without `--yes`.
 
 | Option | Meaning |
 |---|---|
@@ -1210,7 +1409,7 @@ the end of data and removed afterwards. Dry run without `--yes`.
 | `--seconds N` | stop after this many seconds (default 120) |
 | `--source DIR` | also measure reading this directory |
 | `--via-st` | write through the kernel st driver (`/dev/nstN`) instead of SCSI generic |
-| `--sweep DURATION` | map the rates the drive streams at: paced writes this long at each rate, from its top speed down; prints `[rates]` lines |
+| `--sweep DURATION` | map the rates the drive streams at: paced writes this long at each rate, from its top speed down, each judged by the drive's thrashing (at most 5%); prints `[rates]` lines. Steps of 90s or more catch a drive that runs dry slowly |
 | `--sweep-step N` | sweep in steps of N MB/s (default 20) |
 | `--sweep-low N` | sweep down to N MB/s (default a sixth of the top speed, at least 40) |
 | `--yes` | actually write |

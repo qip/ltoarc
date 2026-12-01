@@ -21,7 +21,7 @@ function h(tag, props, ...kids) {
 }
 
 function add(el, kids) {
-  for (const k of kids.flat(Infinity)) {
+  for (const k of [kids].flat(Infinity)) {
     if (k == null || k === false) continue;
     el.append(k instanceof Node ? k : String(k));
   }
@@ -122,7 +122,8 @@ function table(cols, rows, opts = {}) {
   let sortBy = opts.sort ?? null, dir = opts.desc ? -1 : 1;
   const tbody = h('tbody');
   const heads = cols.map((c, i) => h('th', {
-    class: [c.num && 'num', c.key && 'sortable'].filter(Boolean).join(' ') || null,
+    class: [c.num && 'num', c.key && 'sortable', c.wide && 'wideonly'].filter(Boolean).join(' ') || null,
+    title: c.title || null,
     onclick: c.key ? () => { dir = sortBy === i ? -dir : (c.desc ? -1 : 1); sortBy = i; draw(); } : null,
   }, c.t, h('span', { class: 'arrow' })));
   function draw() {
@@ -131,7 +132,7 @@ function table(cols, rows, opts = {}) {
     tbody.replaceChildren(...list.map(r => h('tr', {
       class: [opts.click && 'click', opts.selected && opts.selected(r) && 'sel'].filter(Boolean).join(' ') || null,
       onclick: opts.click ? e => { if (!e.target.closest('a,button,input,label')) opts.click(r, e); } : null,
-    }, cols.map(c => h('td', { class: c.num ? 'num' : c.cls || null }, c.f(r))))));
+    }, cols.map(c => h('td', { class: [c.num ? 'num' : c.cls, c.wide && 'wideonly'].filter(Boolean).join(' ') || null }, c.f(r))))));
   }
   draw();
   return h('div', { class: 'tablewrap' }, h('table', null, h('thead', null, h('tr', null, heads)), tbody));
@@ -144,6 +145,19 @@ function toast(msg, tone, link) {
 }
 
 // ---------------------------------------------------------------- API
+
+/// A request that reads much of the catalog: the server answers one such at a time, so wait
+/// for a turn (about half a minute at most) instead of failing.
+async function heavyApi(path, tries = 30) {
+  for (;;) {
+    try {
+      return await api(path);
+    } catch (e) {
+      if (tries-- <= 0 || !/another large/.test(e.message)) throw e;
+      await new Promise(r => setTimeout(r, 1000));
+    }
+  }
+}
 
 async function api(path, body) {
   const opt = body === undefined ? {} : {
@@ -223,10 +237,22 @@ async function loadDialog(bc, drives) {
   if (ok) startTask({ kind: 'load', barcode: bc, drive: sel.value || null });
 }
 
+// Whether an LTO-7 cartridge is still new enough to become an M8 (9 TB): the drive says.
+async function m8TestDialog(v) {
+  if (!(v.m8_drives || []).length) { toast(`No attached LTO-8 drive in ${v.library || 'its library'}: only LTO-8 drives make M8 cartridges.`, 'bad'); return; }
+  const sel = driveSelect(v.m8_drives, 'Any free LTO-8 drive');
+  const ok = await modal(`Test ${v.barcode} for M8`, [
+    h('p', { style: { margin: 0 } }, 'Asks an LTO-8 drive whether this LTO-7 cartridge is still new enough to become an M8 (9 TB instead of 6 TB). Only the drive knows: it counts a cartridge as new by rules that are not published, and some that have been used a little still qualify.'),
+    h('p', { style: { margin: 0 } }, 'Nothing is written to the cartridge. The drive is set to prefer M8 just for the question, then set back. The answer and the cartridge\'s loads and amount written go to the run log and its events. A cartridge the test loads goes back to its slot afterwards.'),
+    h('label', { class: 'field' }, 'Drive', sel),
+  ], [{ label: 'Cancel' }, { label: 'Test', cls: 'primary', value: true }]);
+  if (ok) startTask({ kind: 'm8test', barcode: v.barcode, drive: sel.value || null });
+}
+
 async function stopRun(r) {
   const ok = await modal(`Stop ${r.title}?`, [
     h('p', { style: { margin: 0 } }, 'It is terminated together with everything it started.'),
-    h('div', { class: 'note-box warn' }, 'A backup stopped half-way leaves its cartridge open; the next use of that cartridge recovers it, and the session stays partial. Post hooks of a job (e.g. destroying a snapshot) do not run.'),
+    h('div', { class: 'note-box warn' }, 'A backup stopped half-way leaves its cartridge open; the next use of that cartridge recovers it, and the session stays partial. Post hooks of a job (e.g. destroying a snapshot) do not run. A stop while the robot moves a cartridge waits until it is in place.'),
   ], [{ label: 'Keep running' }, { label: 'Stop', cls: 'primary', value: true }]);
   if (!ok) return;
   try { await api('stop', { run: r.run }); toast(`Stopping ${r.title}`); } catch (e) { toast(e.message, 'bad'); }
@@ -242,31 +268,164 @@ async function wearDialog() {
   if (ok) startTask({ kind: 'check', retire: retire.checked, clean: clean.checked });
 }
 
+const GiB = 1024 ** 3;
+
+// "24GiB", "500GB", "1.5TiB" in bytes (null if not understood).
+function parseSize(s) {
+  const m = /^\s*([\d.]+)\s*([kmgtp]?)(i?)b?\s*$/i.exec(String(s ?? ''));
+  if (!m) return null;
+  const pow = ' kmgtp'.indexOf(m[2].toLowerCase() || ' ');
+  return Number(m[1]) * (m[3] ? 1024 : 1000) ** Math.max(pow, 0);
+}
+
+// "45 s", "12 min", "2.5 h".
+function secsText(s) {
+  return s < 90 ? `${s.toFixed(0)} s` : s < 5400 ? `${(s / 60).toFixed(0)} min` : `${(s / 3600).toFixed(1)} h`;
+}
+
+// A drive's shoe-shining per GB paced at `rate`, between the rates its sweep measured.
+function pacedCost(table, rate) {
+  const t = [...(table || [])].sort((a, b) => a[0] - b[0]);
+  if (!t.length) return null;
+  if (rate <= t[0][0]) return t[0][1];
+  for (let i = 1; i < t.length; i++) {
+    if (rate <= t[i][0]) {
+      const [r0, c0] = t[i - 1], [r1, c1] = t[i];
+      return c0 + ((c1 - c0) * (rate - r0)) / (r1 - r0);
+    }
+  }
+  return t[t.length - 1][1];
+}
+
+// How the drive is fed and how much is buffered, with an estimate of the shoe-shining each way
+// costs: the time the tape spends accelerating, decelerating or backhitching, as the drive
+// counts it (IBM Tape Thrashing). Bursts cost a stop per buffer-full; paced writing costs the
+// drive's own speed adjustments all along.
+function feedSection(host, prefill) {
+  const d = host.backup || {};
+  const memTotal = host.mem_total || 16 * GiB, memFree = host.mem_available || memTotal / 2;
+  const maxGiB = Math.max(1, Math.floor((memTotal * 0.75) / GiB));
+  const startGiB = Math.max(1, Math.round((parseSize(prefill.buffer ?? d.buffer) ?? host.buffer_default) / GiB));
+  const pace = h('select', null, [['bursts', 'Bursts at full speed (least shoe-shining)'], ['paced', 'Paced to the source (speed matching)']]
+    .map(([v, t]) => h('option', { value: v, selected: v === (prefill.pace || d.pace || 'bursts') }, t)));
+  const buf = h('input', { type: 'range', min: 1, max: maxGiB, step: 1, value: Math.min(startGiB, maxGiB) });
+  const bufValue = h('b');
+  const bufNote = h('small');
+  const spoolOn = h('input', { type: 'checkbox', checked: !prefill.no_spool && !!(prefill.spool || d.spool) });
+  const spoolDir = h('input', { type: 'text', placeholder: '/fast/ltoarc-spool', value: prefill.spool || d.spool || '' });
+  const sizeGB = s => (parseSize(s) ? Math.round(parseSize(s) / 1e9) : '');
+  const spoolGB = h('input', { type: 'number', min: 1, step: 1, placeholder: 'half its free space', value: sizeGB(prefill.spool_size ?? d.spool_size) });
+  const spoolNote = h('small', { class: 'muted' });
+  const drives = host.drives || [];
+  const drivePick = h('select', null, drives.length
+    ? drives.map((x, i) => h('option', { value: i }, `${x.name}${x.measured.length ? '' : ' (not calibrated)'}`))
+    : h('option', { value: -1 }, 'no drive recorded'));
+  const dataGB = h('input', { type: 'number', min: 1, step: 1, value: 1000 });
+  const srcMB = h('input', { type: 'number', min: 1, step: 1, value: 150 });
+  const out = h('div', { class: 'note-box' });
+  const update = () => {
+    const g = Number(buf.value);
+    bufValue.textContent = `${g} GiB`;
+    bufNote.textContent = `installed ${(memTotal / GiB).toFixed(0)} GiB, free now ${(memFree / GiB).toFixed(0)} GiB${g * GiB > memFree ? ': more than is free now' : ''}`;
+    bufNote.style.color = g * GiB > memFree ? 'var(--warn)' : 'var(--muted)';
+    const x = drives[drivePick.value];
+    const m = x && x.measured[0];
+    const st = m || host.assumed || {};
+    const top = st.max_write_mbps || 300, full = st.full_per_gb ?? 0.05, stop = st.per_stop ?? 4.5;
+    const D = Number(dataGB.value) || 0, S = Number(srcMB.value) || 0;
+    const burstGB = (g * GiB) / 1e9 + (spoolOn.checked ? Number(spoolGB.value) || 0 : 0);
+    const stops = S >= top ? 0 : Math.ceil(D / Math.max(burstGB * 0.95, 0.01));
+    const bursts = D * full + stops * stop;
+    const rate = Math.min(S, top);
+    const perGB = pacedCost(st.paced, rate) ?? 0.6;
+    const paced = D * perGB;
+    const better = bursts <= paced ? 'bursts' : 'paced';
+    out.replaceChildren(
+      h('div', null, h('b', null, 'Shoe-shining estimate'), ` for ${num(D)} GB from a ${num(S)} MB/s source`),
+      h('div', { style: { fontWeight: better === 'bursts' ? 600 : 400 } },
+        `Bursts: ${S >= top ? 'full speed throughout while the source keeps up' : `about ${num(stops)} stop${stops === 1 ? '' : 's'}, one per ${burstGB.toFixed(0)} GB buffered`}: ${secsText(bursts)} (${(bursts / Math.max(D, 1)).toFixed(2)} s per GB)`),
+      h('div', { style: { fontWeight: better === 'paced' ? 600 : 400 } },
+        `Paced at ${rate.toFixed(0)} MB/s: ${secsText(paced)} (${perGB.toFixed(2)} s per GB)`),
+      h('small', { class: 'muted' }, m
+        ? `From \`ltoarc calibrate\` on ${x.name} (${m.generation}): ${full.toFixed(2)} s per GB at full speed, ${stop.toFixed(1)} s per stop.`
+        : 'Assumed: as measured on an IBM LTO-8 half-height drive with LTO-7 media. `ltoarc calibrate --tape BARCODE --sweep 90s --yes` measures this drive.'),
+    );
+  };
+  const space = async () => {
+    const dir = spoolDir.value.trim();
+    spoolNote.textContent = '';
+    if (!spoolOn.checked || !dir) return update();
+    try {
+      const r = await api(`space?path=${enc(dir)}`);
+      spoolNote.textContent = `${bytes(r.free)} free there${r.exists ? '' : ' (the folder will be made)'}`;
+      if (!spoolGB.value) spoolGB.value = Math.max(1, Math.floor(r.free / 2e9));
+    } catch (e) {
+      spoolNote.textContent = e.message;
+    }
+    update();
+  };
+  for (const e of [pace, buf, spoolGB, drivePick, dataGB, srcMB]) e.addEventListener('input', update);
+  spoolOn.addEventListener('change', space);
+  spoolDir.addEventListener('change', space);
+  space();
+  const el = [
+    h('label', { class: 'field' }, 'Drive feed', pace),
+    h('label', { class: 'field' }, h('span', null, 'Memory buffer ', bufValue), bufNote, buf),
+    h('label', { class: 'check' }, spoolOn, h('span', null, 'Spool to a fast drive between bursts', h('br'),
+      h('small', { class: 'muted' }, 'a folder on an SSD: each burst can carry far more than memory holds, so the drive stops far less often'))),
+    h('div', { class: 'row' }, h('label', { class: 'field' }, 'Spool folder', spoolNote, spoolDir), h('label', { class: 'field' }, 'Spool size (GB)', spoolGB)),
+    h('div', { class: 'row' }, h('label', { class: 'field' }, 'Estimate for', drivePick), h('label', { class: 'field' }, 'Data (GB)', dataGB), h('label', { class: 'field' }, 'Source (MB/s)', srcMB)),
+    out,
+  ];
+  const values = () => {
+    const on = spoolOn.checked && spoolDir.value.trim();
+    return {
+      pace: pace.value, buffer: `${buf.value}GiB`,
+      spool: on ? spoolDir.value.trim() : null, spool_size: on && spoolGB.value ? `${spoolGB.value}GB` : null,
+      no_spool: !on && !!d.spool,
+    };
+  };
+  return { el, values };
+}
+
+// `prefill`: a request kept with an earlier run (see the run page), to start it again.
 async function backupDialog(prefill = {}) {
-  const sources = h('textarea', { rows: 3, placeholder: '/tank/data' }, prefill.sources || '');
+  const host = await api('host').catch(() => null);
+  const feed = host && feedSection(host, prefill);
+  const sources = h('textarea', { rows: 3, placeholder: '/tank/data' }, [].concat(prefill.sources || []).join('\n'));
   const tape = h('input', { type: 'text', placeholder: 'DC8001L8..', value: prefill.tape || '' });
-  const tape2 = h('input', { type: 'text', placeholder: 'optional, e.g. DC5001L5..' });
-  const job = h('input', { type: 'text', placeholder: 'optional' });
-  const level = h('select', null, ['full', 'incremental', 'differential', 'append'].map(l => h('option', { value: l }, l)));
-  const plan = h('input', { type: 'checkbox', checked: true });
-  const resume = h('input', { type: 'checkbox' });
-  const del = h('input', { type: 'checkbox' });
-  const over = h('input', { type: 'checkbox' });
+  const tape2 = h('input', { type: 'text', placeholder: 'optional, e.g. DC5001L5..', value: prefill.tape2 || '' });
+  const job = h('input', { type: 'text', placeholder: 'optional', value: prefill.job || '' });
+  const level = h('select', null, ['full', 'incremental', 'differential', 'append'].map(l => h('option', { value: l, selected: l === (prefill.level || 'full') }, l)));
+  const scan = h('input', { type: 'checkbox', checked: prefill.scan ?? true });
+  const plan = h('input', { type: 'checkbox', checked: prefill.dry_run ?? true });
+  const resume = h('input', { type: 'checkbox', checked: !!prefill.resume });
+  const del = h('input', { type: 'checkbox', checked: !!prefill.delete_source });
+  const over = h('input', { type: 'checkbox', checked: !!prefill.overwrite });
   const confirmWord = h('input', { type: 'text', placeholder: 'type overwrite' });
   const overNote = h('div', { class: 'note-box warn', hidden: true },
     'Each cartridge the session reaches is relabelled and what it held is forgotten. Run the plan first: it lists what each would lose. ',
     h('label', { class: 'field', style: { marginTop: '8px' } }, 'To overwrite, type "overwrite"', confirmWord));
-  const sync = () => { overNote.hidden = !over.checked; };
+  // A plan always scans the sources.
+  const sync = () => {
+    overNote.hidden = !over.checked;
+    if (plan.checked) scan.checked = true;
+    scan.disabled = plan.checked;
+  };
   over.addEventListener('change', sync);
+  plan.addEventListener('change', sync);
+  sync();
   const v = await modal('Back up now', [
     h('label', { class: 'field' }, 'Sources', h('small', null, 'one absolute path per line'), sources),
     h('div', { class: 'row' }, h('label', { class: 'field' }, 'Cartridges', tape), h('label', { class: 'field' }, 'Second copy', tape2)),
     h('div', { class: 'row' }, h('label', { class: 'field' }, 'Job', h('small', null, 'needed for levels other than full'), job), h('label', { class: 'field' }, 'Level', level)),
     h('label', { class: 'check' }, plan, h('span', null, 'Only show the plan', h('br'), h('small', { class: 'muted' }, 'scans the sources and lists which cartridges it would write to; writes nothing'))),
+    h('label', { class: 'check' }, scan, h('span', null, 'Scan the sources first', h('br'), h('small', { class: 'muted' }, 'a quick pass reading only file sizes, so the backup shows a percentage and ETA and picks the drive speed better'))),
     h('label', { class: 'check' }, resume, h('span', null, 'Resume', h('br'), h('small', { class: 'muted' }, 'continue the last session of this job (or these sources) that ended partial: what it holds is not saved again'))),
     h('label', { class: 'check' }, del, h('span', null, 'Delete the source files once the session is complete', h('br'), h('small', { class: 'muted' }, 'files changed since they were read stay'))),
     h('label', { class: 'check' }, over, h('span', null, 'Overwrite the cartridges instead of appending')),
     overNote,
+    feed && feed.el,
   ], [{ label: 'Cancel' }, { label: 'Start', cls: 'primary', value: true }], () => {
     if (!sources.value.trim()) return 'Give at least one source.';
     if (!tape.value.trim()) return 'Give the cartridges to write.';
@@ -276,7 +435,8 @@ async function backupDialog(prefill = {}) {
   if (!v) return;
   startTask({
     kind: 'backup', sources: sources.value.split('\n').map(s => s.trim()).filter(Boolean), tape: tape.value, tape2: tape2.value,
-    job: job.value, level: level.value, dry_run: plan.checked, overwrite: over.checked, resume: resume.checked, delete_source: del.checked,
+    job: job.value, level: level.value, scan: scan.checked, dry_run: plan.checked, overwrite: over.checked, resume: resume.checked, delete_source: del.checked,
+    ...(feed ? feed.values() : {}),
   });
 }
 
@@ -430,12 +590,46 @@ function runsTable(runs, compact) {
   ], runs, { empty: 'No runs yet.' });
 }
 
-// "matched 151 MB/s (149-157) · 0 pauses (0.0 s) · 1 cycle"
+// The latest verify of a cartridge: what it found, and how the drive read (its own counters).
+function verifyFacts(x) {
+  const share = x.unheld_seconds ? ` (${((100 * x.thrashing_seconds) / x.unheld_seconds).toFixed(1)}%)` : '';
+  return facts([
+    ['When', h('span', null, stamp(x.at), ` in ${x.drive}, took ${dur(x.seconds)}`)],
+    ['Result', x.ok ? chip('ok') : h('span', { style: { color: 'var(--bad)' } }, `${num(x.errors)} error(s), ${num(x.missing)} chunk(s) missing`)],
+    ['Checked', `${num(x.sessions)} session(s), ${num(x.files)} file(s), ${bytes(x.bytes)}`],
+    ['Read', `${bytes(x.read_bytes)} at ${x.mbps.toFixed(0)} MB/s${x.matched_mbps != null ? `, paced at about ${x.matched_mbps.toFixed(0)} MB/s` : ', full speed'}`],
+    ['Shoe-shining', x.thrashing_seconds != null ? `${x.thrashing_seconds.toFixed(1)} s accelerating, decelerating or backhitching${share}`
+      : x.ratios_disagree ? "not shown: the drive's thrashing and efficiency ratios contradict each other" : 'not reported'],
+    x.useful_seconds != null && x.unheld_seconds ? ['Tape efficiency', `${Math.min(100, (100 * x.useful_seconds) / x.unheld_seconds).toFixed(0)}% of the time usefully moving`] : null,
+    ['Stops', x.stops != null ? `${num(x.stops)} beyond ${num(x.locates)} locate(s); read-ahead full ${num(x.readahead_full)} time(s)` : '–'],
+    ['Host held off', x.holdoffs != null ? `${num(x.holdoffs)} time(s), ${x.held_seconds.toFixed(1)} s (waiting on the drive, its buffer empty: the tape keeps moving)` : '–'],
+    ['Wraps, speed changes', x.wraps != null ? `${num(x.wraps)} wrap change(s), ${num(x.speed_changes)} speed change(s) (${num(x.speed_forced)} forced)` : '–'],
+    ['Error recovery retries', x.retries != null ? num(x.retries) : 'not reported'],
+  ]);
+}
+
+// Shoe-shining as the drive counts it (IBM Tape Thrashing): "2.1 s (2.6%)".
+function thrashText(w) {
+  if (w.thrashing_seconds == null) return w.ratios_disagree ? 'not shown (drive ratios contradict)' : null;
+  const share = w.unheld_seconds ? ` (${(100 * w.thrashing_seconds / w.unheld_seconds).toFixed(1)}%)` : '';
+  return `${w.thrashing_seconds.toFixed(1)} s${share}`;
+}
+
+// The host held off by a full drive buffer (IBM "write pauses"; older sessions recorded them as
+// pauses): flow control, the tape keeps moving.
+function holdoffText(w) {
+  const n = w.holdoffs ?? w.pauses, secs = w.held_seconds ?? w.paused_seconds;
+  return n == null ? null : `${n}${n ? ` (${secs.toFixed(1)} s)` : ''}`;
+}
+
+// "matched 151 MB/s (149-157) · thrashing 2.1 s (2.6%) · 913 holdoffs (39.2 s) · 14 cycles"
 function writerText(w) {
   const parts = [];
   if (w.matched_mbps != null) parts.push(`matched ${w.matched_mbps.toFixed(0)} MB/s (${w.matched_min_mbps.toFixed(0)}–${w.matched_max_mbps.toFixed(0)})`);
   else parts.push('full speed');
-  if (w.pauses != null) parts.push(`${w.pauses} pause${w.pauses === 1 ? '' : 's'}${w.pauses ? ` (${w.paused_seconds.toFixed(1)} s stopped)` : ''}`);
+  if (thrashText(w)) parts.push(`thrashing ${thrashText(w)}`);
+  const n = w.holdoffs ?? w.pauses;
+  if (n != null) parts.push(`${n} holdoff${n === 1 ? '' : 's'}`);
   if (w.cycles != null) parts.push(`${w.cycles} cycle${w.cycles === 1 ? '' : 's'}`);
   return parts.join(' · ');
 }
@@ -525,11 +719,13 @@ function tile(label, value, note) {
   return h('div', { class: 'card tile' }, h('div', { class: 'label' }, label), h('div', { class: 'value' }, value), h('div', { class: 'note' }, note));
 }
 
+const scanDialog = () => confirmTask({ kind: 'hwscan' }, 'Scan for libraries and drives?', 'Finds the libraries and tape drives this host can reach, and which bay each drive is in, as after moving or swapping drives. Nothing moves. Drives must be idle.', 'Scan');
+
 async function pLibrary() {
   const d = await api('library');
   return h('div', null,
-    pageHead('Library', 'Where each cartridge is; drag cartridges to move them', [btn('Read inventory', () => confirmTask({ kind: 'inventory' }, 'Read the library inventories?', 'Reads which cartridges are in which slots and drives, and records new barcodes. Nothing moves.', 'Read'))]),
-    d.libraries.length ? d.libraries.map(libraryCard) : h('div', { class: 'card' }, empty('No libraries registered. Run ltoarc hw scan.')),
+    pageHead('Library', 'Where each cartridge is; drag cartridges to move them', [btn('Read inventory', () => confirmTask({ kind: 'inventory' }, 'Read the library inventories?', 'Reads which cartridges are in which slots and drives, and records new barcodes. Nothing moves. Cartridges whose barcode the library cannot read can then be named on this page.', 'Read')), btn('Scan hardware', scanDialog)]),
+    d.libraries.length ? d.libraries.map(l => libraryCard(l, d.outside)) : h('div', { class: 'card' }, empty('No libraries registered. Scan hardware to find them.')),
     d.outside.length ? section('Not in a library', h('div', { class: 'card' }, volumesTable(d.outside))) : null);
 }
 
@@ -538,8 +734,10 @@ const placeKey = e => `${e.kind}:${e.n}`;
 // A library as it looks (magazines left and right of the drives, front at the outer edges),
 // or as a grid when its layout is not known. Cartridges dragged between slots make a plan of
 // moves, run as one task; one dropped on a drive is loaded, one dragged out of a drive is
-// unloaded into that slot.
-function libraryCard(l) {
+// unloaded into that slot. A cartridge without a readable barcode that the catalog has no
+// name for is named by clicking it; `outside` (cartridges in no library) offers the names of
+// those the catalog lost track of.
+function libraryCard(l, outside = []) {
   const els = new Map(l.elements.map(e => [placeKey(e), e]));
   const start = new Map(l.elements.filter(e => e.kind !== 'drive' && e.volume).map(e => [placeKey(e), e.volume]));
   const home = new Map([...start].map(([k, v]) => [v.barcode, k]));
@@ -551,10 +749,11 @@ function libraryCard(l) {
   const placeArg = k => { const e = els.get(k); return e.kind === 'ie' ? `ie${e.n}` : String(e.n); };
   const usable = e => e.kind !== 'drive' || (e.drive && e.attached);
 
-  // What a drop of the cartridge at `from` on `to` would do: null when it cannot go there.
+  // What a drop of the cartridge at `from` on `to` would do: null when it cannot go there
+  // (a place holding a cartridge without a name is taken).
   function dropping(from, to) {
     const src = els.get(from), dst = els.get(to);
-    if (from === to || !usable(src) || !usable(dst)) return null;
+    if (from === to || !usable(src) || !usable(dst) || (dst.unnamed && !at.get(to))) return null;
     if (src.kind === 'drive') return dst.kind === 'slot' && !at.get(to) ? 'unload' : null;
     if (dst.kind === 'drive') return 'load';
     return 'move';
@@ -588,7 +787,8 @@ function libraryCard(l) {
     const e = els.get(k);
     const v = e.kind === 'drive' ? e.volume : at.get(k);
     const from = v && e.kind !== 'drive' && home.get(v.barcode) !== k ? els.get(home.get(v.barcode)).name : null;
-    const t = slotTile(e, v, { rack: !!l.layout, from });
+    const onName = !v && e.unnamed && e.kind !== 'drive' ? () => nameDialog(l, e, outside) : null;
+    const t = slotTile(e, v, { rack: !!l.layout, from, onName });
     if (v && usable(e)) {
       t.draggable = true;
       t.addEventListener('dragstart', ev => { dragging = k; ev.dataTransfer.effectAllowed = 'move'; ev.dataTransfer.setData('text/plain', v.barcode); t.classList.add('dragging'); });
@@ -634,12 +834,14 @@ function libraryCard(l) {
   draw();
 
   const held = l.elements.filter(e => e.volume).length;
+  const unnamed = l.elements.filter(e => e.unnamed && !e.volume).length;
   return h('div', { class: 'card lib' },
-    h('h2', null, l.name, h('span', { class: 'muted', style: { fontWeight: '400', fontSize: '13px' } }, `${l.vendor} ${l.product} · serial ${l.serial} · ${held} cartridges`)),
+    h('h2', null, l.name, h('span', { class: 'muted', style: { fontWeight: '400', fontSize: '13px' } }, `${l.vendor} ${l.product} · serial ${l.serial} · ${held} cartridges${unnamed ? ` · ${unnamed} without a name` : ''}`)),
     h('div', { class: 'legend' },
       h('span', null, h('i', { style: { background: 'var(--accent)' } }), 'data on the cartridge'),
       h('span', null, h('i', { style: { background: 'var(--warn)' } }), 'retiring'),
       h('span', null, h('i', { style: { background: 'var(--info)' } }), 'cleaning'),
+      unnamed ? h('span', null, h('i', { style: { background: 'var(--warn-soft)', outline: '1px dashed var(--warn)' } }), 'no barcode: click to name it') : null,
       h('span', null, `as of ${when(l.last_seen)}`)),
     bar, map);
 }
@@ -652,6 +854,11 @@ function slotTile(e, v, opt = {}) {
   const where = h('div', { class: 'where' }, h('span', null, label), v ? gen(v.generation) : null);
   const cls = ['slot', isDrive && 'drive', e.kind === 'ie' && 'ie', opt.from && 'moved'];
   const name = isDrive && e.drive ? `${e.drive} (${e.name})` : e.name;
+  if (!v && e.unnamed) {
+    const tip = `${name}: a cartridge without a readable barcode${e.unnamed.exception ? ` (exception ${e.unnamed.exception})` : ''}`;
+    return h(opt.onName ? 'button' : 'div', { class: [...cls, 'unnamed'].filter(Boolean).join(' '), type: opt.onName ? 'button' : null, onclick: opt.onName, title: opt.onName ? `${tip}; click to name it` : `${tip}; unload it to a slot to name it` },
+      where, h('div', { class: 'bc' }, 'no barcode'), h('div', { class: 'line' }, opt.onName ? 'click to name it' : 'unload to name it'));
+  }
   if (!v) return h('div', { class: [...cls, 'empty'].filter(Boolean).join(' '), title: name }, where, h('div', { class: 'line' }, isDrive ? (!e.drive ? 'no drive' : e.attached ? 'no cartridge' : 'not attached here') : 'empty'));
   const u = used(v);
   const state = v.kind === 'cleaning' ? 'cleaning' : v.state;
@@ -660,6 +867,100 @@ function slotTile(e, v, opt = {}) {
   return h('a', { class: [...cls, state].filter(Boolean).join(' '), href: `#/cartridge/${enc(v.barcode)}`, title: [`${v.barcode} in ${name}`, state, sessions, v.room != null && v.kind !== 'cleaning' ? `${bytes(v.room)} free` : null].filter(Boolean).join(' · ') },
     where, h('div', { class: 'bc' }, v.barcode), h('div', { class: 'line' }, line),
     u != null && v.kind !== 'cleaning' ? h('div', { class: 'track' }, h('i', { style: { width: `${Math.min(100, (100 * u) / v.capacity).toFixed(1)}%` } })) : null);
+}
+
+// Name a cartridge whose barcode the library cannot read, where it is: ltoarc then tracks it
+// by its place. A name the catalog has for a cartridge without barcode that is in no library
+// records that one here again.
+async function nameDialog(l, e, outside) {
+  const lost = outside.filter(v => !v.labelled);
+  const listId = `names-${l.name}`;
+  const name = h('input', { type: 'text', list: listId, placeholder: lost.length ? lost[0].barcode : 'e.g. DC1001L7', autocomplete: 'off', spellcheck: 'false' });
+  const genSel = h('select', null, h('option', { value: '' }, 'Not known: learned when it is first loaded'), genOptions());
+  const known = h('div', { class: 'note-box warn', hidden: true });
+  const match = () => lost.find(x => x.barcode.toLowerCase() === name.value.trim().toLowerCase());
+  const sync = () => {
+    const v = match();
+    known.hidden = !v;
+    genSel.disabled = !!v;
+    if (v) known.textContent = `${v.barcode} is in the catalog${v.sessions ? ` with ${v.sessions} session${v.sessions === 1 ? '' : 's'}` : ''} but in no library: it is recorded in ${e.name}. Name it so only if this is that cartridge.`;
+  };
+  name.addEventListener('input', sync);
+  const from = e.unnamed.from ? ` The library says it was last moved here from ${e.unnamed.from}.` : '';
+  const ok = await modal(`Name the cartridge in ${e.name}`, [
+    h('p', { style: { margin: 0 } }, `${l.name} reads no barcode on it${e.unnamed.exception ? ` (exception ${e.unnamed.exception})` : ''}. ltoarc tracks it by its place under the name you give it, uses the name wherever a barcode would be (tape sets, moves) and writes it to the cartridge memory when it labels the cartridge.${from}`),
+    h('label', { class: 'field' }, 'Name',
+      h('small', null, lost.length ? `in the catalog but in no library: ${lost.map(v => v.barcode).join(', ')}` : 'letters, digits, -, _ or .'),
+      name, h('datalist', { id: listId }, lost.map(v => h('option', { value: v.barcode })))),
+    known,
+    h('label', { class: 'field' }, 'Generation', genSel),
+  ], [{ label: 'Cancel' }, { label: 'Name it', cls: 'primary', value: true }], () => {
+    const n = name.value.trim();
+    if (match()) return null;
+    if (!/^[A-Za-z0-9._-]{1,32}$/.test(n) || n.includes('..')) return 'A name is 1 to 32 letters, digits, "-", "_" or "." (no "..").';
+    return null;
+  });
+  if (!ok) return;
+  const v = match();
+  startTask({
+    kind: 'name', library: l.name, place: e.kind === 'ie' ? `ie${e.n}` : String(e.n),
+    name: v ? v.barcode : name.value.trim(), generation: v ? null : genSel.value || null,
+  });
+}
+
+const GENERATIONS = ['LTO-5', 'LTO-6', 'LTO-7', 'LTO-7 M8', 'LTO-8', 'LTO-9'];
+const genOptions = (selected, only = GENERATIONS) => only.map(g => h('option', { value: g, selected: g === selected },
+  g === 'LTO-7 M8' ? 'LTO-7 M8: a new LTO-7 cartridge, formatted as M8 (9 TB) when first written' : g));
+
+// The generation of a cartridge not written yet whose barcode does not say it (the library
+// reports 6 characters, or it was named by hand). A drive that says otherwise on load wins.
+async function generationDialog(v) {
+  const fromBarcode = (v.barcode.match(/(L[0-9A-Z]|M8)$/i) || [])[0];
+  const only = fromBarcode && /^L7$/i.test(fromBarcode) ? ['LTO-7', 'LTO-7 M8'] : GENERATIONS;
+  const sel = h('select', null, genOptions(v.generation || (only.length === 2 ? 'LTO-7' : 'LTO-8'), only));
+  const ok = await modal(`Generation of ${v.barcode}`, [
+    h('p', { style: { margin: 0 } }, 'Without it, the cartridge counts as size unknown in tape sets and goes to the newest drive. It is checked when the cartridge is first loaded: what the drive reports wins.'),
+    h('label', { class: 'field' }, 'Generation', sel),
+  ], [{ label: 'Cancel' }, { label: 'Record', cls: 'primary', value: true }]);
+  if (ok) startTask({ kind: 'generation', barcode: v.barcode, generation: sel.value });
+}
+
+// Rename a cartridge named by hand (no barcode the library reads). Its sessions and history
+// go with it; a cartridge that holds data is warned about: the name on its tape stays, and
+// tape sets that name it no longer reach it.
+async function renameDialog(v) {
+  const name = h('input', { type: 'text', value: v.barcode, autocomplete: 'off', spellcheck: 'false' });
+  const plural = (n, w) => `${n} ${w}${n === 1 ? '' : 's'}`;
+  const notes = [];
+  if (v.sessions) {
+    notes.push(h('div', { class: 'note-box warn' },
+      h('strong', null, `${v.barcode} holds ${plural(v.sessions, 'session')}${v.room != null && v.capacity ? ` (${bytes(v.capacity - v.room)} used)` : ''}. `),
+      'They stay with it under the new name. Its ltoarc label and cartridge memory keep the name ', h('span', { class: 'mono' }, v.barcode),
+      ': tape info shows it, and a catalog rebuilt from the tapes alone needs it named again. ',
+      'Tape sets that name it, in jobs or ranges such as ', h('span', { class: 'mono' }, `${v.barcode}..`), ', no longer include it.'));
+  } else if (v.uuid) {
+    notes.push(h('div', { class: 'note-box' }, `It is labelled but holds nothing yet. Its ltoarc label keeps the name ${v.barcode}; the catalog knows it by its volume UUID.`));
+  }
+  if ((v.in_jobs || []).length) {
+    notes.push(h('div', { class: 'note-box warn' }, 'Jobs that reach it by name: ',
+      v.in_jobs.map((j, i) => [i ? ', ' : '', h('strong', null, j.job), ' (', h('span', { class: 'mono' }, `${j.key} = "${j.spec}"`), ')']),
+      '. Change them in the jobs file if they should still use it.'));
+  }
+  const confirm = h('input', { type: 'checkbox' });
+  const needsConfirm = !!v.sessions;
+  const ok = await modal(`Rename ${v.barcode}`, [
+    h('p', { style: { margin: 0 } }, 'Only the name in the catalog changes: the cartridge keeps its place, sessions, wear history and events.'),
+    h('label', { class: 'field' }, 'New name', h('small', null, 'letters, digits, -, _ or .; used wherever a barcode would be, e.g. in tape sets'), name),
+    notes,
+    needsConfirm ? h('label', { class: 'check' }, confirm, h('span', null, `Rename it although it holds data`)) : null,
+  ], [{ label: 'Cancel' }, { label: 'Rename', cls: 'primary', value: true }], () => {
+    const n = name.value.trim();
+    if (n === v.barcode) return `It is already called ${v.barcode}.`;
+    if (!/^[A-Za-z0-9._-]{1,32}$/.test(n) || n.includes('..')) return 'A name is 1 to 32 letters, digits, "-", "_" or "." (no "..").';
+    if (needsConfirm && !confirm.checked) return 'Tick the box to rename a cartridge that holds data.';
+    return null;
+  });
+  if (ok) startTask({ kind: 'rename', barcode: v.barcode, name: name.value.trim() });
 }
 
 // Move a cartridge to another slot of its library (one already there changes places with it).
@@ -697,6 +998,9 @@ async function pCartridge([bc]) {
   if (v.sessions) actions.push(btn('Copy…', () => copyFromCartridge(v.barcode)));
   if (inDrive) actions.push(btn('Unload', () => confirmTask({ kind: 'unload', drive: v.drives.length === 1 ? v.drives[0] : null }, `Unload ${v.barcode}?`, 'The drive rewinds and unloads it, and the library puts it back in its slot.', 'Unload')));
   else if (v.library) actions.push(btn('Load…', () => loadDialog(v.barcode, v.drives)), btn('Move…', () => moveDialog(v)));
+  if (!v.labelled) actions.push(btn('Rename…', () => renameDialog(v)));
+  if (v.kind === 'data' && v.state === 'new' && !v.uuid) actions.push(btn('Set generation…', () => generationDialog(v)));
+  if (v.kind === 'data' && (v.generation || '').startsWith('LTO-7')) actions.push(btn('Test M8…', () => m8TestDialog(v)));
   const u = used(v);
   return h('div', null,
     pageHead(h('span', { class: 'mono' }, v.barcode), h('span', { class: 'chips' }, chip(v.kind === 'cleaning' ? 'cleaning' : v.state), gen(v.generation), v.pool ? chip(`pool ${v.pool}`) : null), actions, h('a', { href: '#/cartridges' }, 'Cartridges')),
@@ -724,6 +1028,7 @@ async function pCartridge([bc]) {
       { t: 'Blocks', f: p => h('span', { class: 'mono' }, `${p.start}..${p.end ?? '?'}`), num: true },
       { t: 'Verified', f: p => (p.verified_at ? rel(p.verified_at) : h('span', { class: 'faint' }, 'never')) },
     ], v.parts, { empty: 'Nothing written to it yet.' }))),
+    v.last_verify && section('Last verify', h('div', { class: 'card pad' }, verifyFacts(v.last_verify))),
     section('Wear history', h('div', { class: 'card' }, table([
       { t: 'Taken', f: r => stamp(r.at) },
       { t: 'Event', f: r => r.event },
@@ -820,11 +1125,14 @@ async function pSession([key]) {
       { t: 'Drive', f: (w, i) => `#${writers.indexOf(w) + 1}` },
       { t: 'Written', f: w => bytes(w.bytes), num: true },
       { t: 'Matched rate', f: w => (w.matched_mbps != null ? `${w.matched_mbps.toFixed(0)} MB/s (${w.matched_min_mbps.toFixed(0)}–${w.matched_max_mbps.toFixed(0)})` : 'full speed'), num: true },
-      { t: 'Pauses', f: w => (w.pauses != null ? `${w.pauses} (${w.paused_seconds.toFixed(1)} s)` : '–'), num: true },
+      { t: 'Thrashing', f: w => thrashText(w) ?? '–', num: true },
+      { t: 'Host held off', f: w => holdoffText(w) ?? '–', num: true },
+      { t: 'Retries', f: w => (w.retries != null ? num(w.retries) : '–'), num: true },
       { t: 'Cycles', f: w => num(w.cycles), num: true },
+      { t: 'Wraps', f: w => (w.wraps != null ? num(w.wraps) : '–'), num: true },
       { t: 'Speed changes', f: w => num(w.speed_changes), num: true },
       { t: 'Buffer ran dry', f: w => num(w.underruns), num: true },
-      { t: 'Streaming', f: w => (w.streaming_seconds != null ? dur(w.streaming_seconds) : '–'), num: true },
+      { t: 'Writing', f: w => { const t = w.unheld_seconds ?? w.streaming_seconds; return t != null ? dur(t) : '–'; }, num: true },
     ], writers) : empty('Not recorded for this session (written before ltoarc kept drive reports).'))),
     section('Cartridges', h('div', { class: 'card' }, table([
       { t: 'Copy', f: p => p.copy, num: true },
@@ -852,7 +1160,7 @@ async function pBrowse(_, q) {
     if (extra.find) n.set('find', extra.find);
     location.hash = `#/browse?${n}`;
   };
-  let data = pattern ? await api(`find?pattern=${enc(pattern)}&under=${enc(path)}${viewQs}`) : await api(`ls?path=${enc(path)}${viewQs}`);
+  let data = pattern ? await heavyApi(`find?pattern=${enc(pattern)}&under=${enc(path)}${viewQs}`) : await api(`ls?path=${enc(path)}${viewQs}`);
   // A file's path (a link to the file): show its folder, with the file open.
   let file = null;
   if (!pattern && data.self && data.self.kind !== 'dir') {
@@ -889,6 +1197,21 @@ async function pBrowse(_, q) {
       btn('Restore…', () => restoreDialog([...selected], view), 'small primary'), btn('Clear', () => { selected.clear(); render(); }, 'small'));
   };
 
+  const closePanel = () => { layout.classList.remove('open'); panel.hidden = true; current = null; };
+  async function openFolder(p) {
+    current = `${p}/`;
+    layout.classList.add('open');
+    panel.hidden = false;
+    panel.replaceChildren(h('div', { class: 'pbody' }, 'Reading the catalog…'));
+    try {
+      const t = await heavyApi(`tree?path=${enc(p)}${viewQs}`);
+      if (current !== `${p}/`) return;
+      panel.replaceChildren(folderPanel(t, closePanel));
+    } catch (e) {
+      panel.replaceChildren(h('div', { class: 'pbody' }, errorBox(e)));
+    }
+  }
+
   async function openPanel(p, objectId) {
     current = p;
     layout.classList.add('open');
@@ -918,8 +1241,10 @@ async function pBrowse(_, q) {
       },
       { t: 'Size', f: x => (x.kind === 'dir' ? '' : bytes(x.size)), num: true, key: x => (x.kind === 'dir' ? -1 : x.size) },
       { t: 'Modified', f: x => (x.mtime ? stamp(x.mtime) : ''), key: x => x.mtime },
-      { t: 'Owner', f: x => (x.user ? `${x.user}:${x.group}` : ''), cls: 'muted' },
-      { t: 'Mode', f: x => h('span', { class: 'mono muted' }, x.mode || '') },
+      { t: 'Backed up', title: 'Files: the session that backed up this version. Folders: the last session that backed up anything in them.', f: x => (x.backed_up ? h('span', { class: 'nowrap' }, stamp(x.backed_up), ' ', h('span', { class: 'muted', onclick: e => e.stopPropagation() }, sessLink(x.session_short))) : ''), key: x => x.backed_up },
+      { t: 'Cartridge', f: x => tapesCell(x), key: x => (x.tapes || []).join(',') },
+      { t: 'Owner', f: x => (x.user ? `${x.user}:${x.group}` : ''), cls: 'muted', wide: true },
+      { t: 'Mode', f: x => h('span', { class: 'mono muted' }, x.mode || ''), wide: true },
       { t: '', f: x => [x.status && x.status !== 'ok' ? chip(x.status, 'warn') : null, x.by_reference ? chip('by ref.', 'info') : null] },
     ], entries, {
       empty: pattern ? 'No matches.' : 'Nothing archived here in this view.',
@@ -930,19 +1255,73 @@ async function pBrowse(_, q) {
   };
   render();
 
+  // Folders' last backups come separately (they mean reading everything under each folder),
+  // and fill in once known; a busy or too large catalog leaves them out.
+  let folderNote = h('div');
+  if (!pattern && entries.some(x => x.kind === 'dir')) {
+    heavyApi(`folders?path=${enc(path)}${viewQs}`).then(m => {
+      entries.forEach(x => { if (x.kind === 'dir' && m[x.name]) Object.assign(x, m[x.name]); });
+      render();
+    }).catch(e => folderNote.replaceChildren(h('div', { class: 'empty' }, `Folders' last backups not shown: ${e.message}`)));
+  }
+
   const total = data.total;
   layout.append(h('div', { class: 'card' },
     h('div', { class: 'table-tools' }, crumbs, h('span', { class: 'grow' }),
       h('label', { class: 'muted', style: { fontSize: '13px' } }, 'As of ', asOf), sess, find,
       view.as_of || view.session ? btn('Latest', () => { location.hash = `#/browse?path=${enc(path)}`; }, 'small') : null),
-    selbar, listBox,
+    selbar, listBox, folderNote,
+    !pattern && data.tapes_complete === false ? h('div', { class: 'empty' }, 'Cartridges not shown: looking them up for this many files took too long.') : null,
     total > entries.length ? h('div', { class: 'empty' }, `Showing ${num(entries.length)} of ${num(total)}.`) : null), panel);
 
   const actions = [];
+  if (!pattern) actions.push(btn(path === '/' ? 'About the archive' : 'About this folder', () => openFolder(path)));
   if (path !== '/' && !pattern) actions.push(btn('Restore this folder…', () => restoreDialog([path], view)));
   const head = pageHead('Browse', view.session ? `Session ${view.session} only` : view.as_of ? `The archive as it was at ${view.as_of.replace('T', ' ')}` : 'The latest version of every file', actions);
   if (file) setTimeout(() => openPanel(file), 0);
+  else if (q.get('about') && !pattern) setTimeout(() => openFolder(path), 0);
   return h('div', null, head, layout);
+}
+
+/// A listing's cartridge cell: the first copy's cartridges (a file may span two), and how many
+/// copies there are.
+function tapesCell(x) {
+  const t = x.tapes || [];
+  if (!t.length) return '';
+  const shown = t.slice(0, 2);
+  return h('span', { class: 'nowrap', onclick: e => e.stopPropagation() },
+    shown.map((b, i) => [i ? ', ' : '', tapeLink(b)]),
+    t.length > 2 ? h('span', { class: 'muted' }, ` +${t.length - 2}`) : null,
+    x.copies > 1 ? h('span', { class: 'muted', title: `${x.copies} copies on tape` }, ` ×${x.copies}`) : null);
+}
+
+/// About a folder: what it holds, its last backup, and the sessions and cartridges it is on.
+function folderPanel(t, close) {
+  const name = t.path === '/' ? 'The archive' : t.path.split('/').pop();
+  const top = h('div', { class: 'phead' }, h('div', { style: { minWidth: '0' } }, h('h2', { style: { overflowWrap: 'anywhere' } }, name), h('div', { class: 'muted mono', style: { fontSize: '12px', overflowWrap: 'anywhere' } }, t.path)), btn('×', close, 'small'));
+  const copies = [...new Set(t.tapes.map(x => x.copy))];
+  return h('div', null, top, h('div', { class: 'pbody' },
+    h('dl', { class: 'kv' },
+      h('dt', null, 'Holds'), h('dd', null, `${num(t.files)} files, ${bytes(t.bytes)}`, t.entries > t.files ? h('span', { class: 'muted' }, ` (${num(t.entries - t.files)} folders, links and other entries)`) : null),
+      h('dt', null, 'Last backup'), h('dd', null, t.last_backup ? [stamp(t.last_backup), h('span', { class: 'muted' }, ` (${ago(t.last_backup)})`)] : '–')),
+    h('h3', null, `Sessions (${t.sessions.length})`),
+    h('p', { class: 'muted', style: { fontSize: '12px', margin: '0 0 6px' } }, 'The sessions that backed up what the folder holds in this view, newest first. Unchanged files stay with the session that backed them up first.'),
+    table([
+      { t: 'Session', f: s => h('span', null, sessLink(s.short), h('div', { class: 'muted', style: { fontSize: '12px' } }, [s.job, s.level].filter(Boolean).join(' · '))) },
+      { t: 'Started', f: s => h('span', { class: 'nowrap', title: `${when(s.started)} (${ago(s.started)})` }, when(s.started).slice(0, 10)), key: s => s.started },
+      { t: 'Files', f: s => num(s.files), num: true, key: s => s.files },
+      { t: 'Size', f: s => bytes(s.bytes), num: true, key: s => s.bytes },
+      { t: '', f: s => (s.status !== 'complete' ? chip(s.status, 'warn') : null) },
+    ], t.sessions, { empty: 'Nothing backed up here in this view.' }),
+    h('h3', null, `Cartridges (${new Set(t.tapes.map(x => x.barcode)).size})`),
+    t.tapes.length ? copies.map(c => h('div', null,
+      copies.length > 1 ? h('div', { class: 'muted', style: { fontSize: '12px', margin: '6px 0 2px' } }, `copy ${c}`) : null,
+      table([
+        { t: 'Cartridge', f: x => tapeLink(x.barcode) },
+        { t: 'Files', f: x => num(x.files), num: true, key: x => x.files },
+        { t: 'Size', f: x => bytes(x.bytes), num: true, key: x => x.bytes },
+      ], t.tapes.filter(x => x.copy === c)))) : empty('No file data on tape here (only folders, links or empty files).'),
+    h('p', { class: 'muted', style: { fontSize: '12px' } }, 'A file that continues from one cartridge to the next counts on both.')));
 }
 
 function filePanel(s, view, close, pick) {
@@ -954,6 +1333,7 @@ function filePanel(s, view, close, pick) {
     h('dl', { class: 'kv' },
       h('dt', null, 'Size'), h('dd', null, `${bytes(c.size)} (${num(c.size)} bytes)`),
       h('dt', null, 'Modified'), h('dd', null, stamp(c.mtime)),
+      c.backed_up ? [h('dt', null, 'Backed up'), h('dd', null, stamp(c.backed_up), ' by session ', sessLink(c.session_short), c.job ? h('span', { class: 'muted' }, ` · job ${c.job}`) : null, c.session_status && c.session_status !== 'complete' ? [' ', chip(c.session_status, 'warn')] : null)] : null,
       h('dt', null, 'Owner'), h('dd', null, `${c.user}:${c.group}`),
       h('dt', null, 'Mode'), h('dd', { class: 'mono' }, c.mode),
       c.target ? [h('dt', null, 'Target'), h('dd', { class: 'mono' }, c.target)] : null,
@@ -1022,7 +1402,8 @@ async function pActivity(_, q) {
     h('option', { value: '' }, 'All jobs and tasks'), names.map(n => h('option', { value: n, selected: n === job }, n.startsWith('@') ? `${n.slice(1)} (task)` : n)));
   return h('div', null,
     pageHead('Activity', 'Job runs, and tasks started here', [
-      btn('Read inventory', () => confirmTask({ kind: 'inventory' }, 'Read the library inventories?', 'Reads which cartridges are in which slots and drives, and records new barcodes. Nothing moves.', 'Read')),
+      btn('Read inventory', () => confirmTask({ kind: 'inventory' }, 'Read the library inventories?', 'Reads which cartridges are in which slots and drives, and records new barcodes. Nothing moves. Cartridges whose barcode the library cannot read can then be named on this page.', 'Read')),
+      btn('Scan hardware', scanDialog),
       btn('Check wear…', wearDialog),
     ]),
     section('Running', runningList(jobs.running)),
@@ -1039,6 +1420,15 @@ function logLine(line) {
     : PROGRESS.test(line) ? 'l-prog'
     : /^(session|tape|drive|data|dest|source|matched|tapes|copy 2|entries|read|restored|verified)\b/.test(t) ? 'l-key' : null;
   return h('span', { class: cls }, `${line}\n`);
+}
+
+// A finished backup started from this page, offered again with the same settings: a plan
+// that went well for real, anything else as it was.
+function again(d) {
+  const rq = d.request;
+  if (!rq || rq.kind !== 'backup') return [];
+  if (rq.dry_run && d.run.status === 'ok') return [btn('Back up for real…', () => backupDialog({ ...rq, dry_run: false }), 'primary')];
+  return [btn('Run again…', () => backupDialog(rq))];
 }
 
 async function pRun([id]) {
@@ -1064,7 +1454,7 @@ async function pRun([id]) {
     const r = d.run, running = d.running;
     const title = r.job.startsWith('@') ? r.run : `${r.job} · run ${r.run}`;
     head.replaceChildren(pageHead(title, h('span', { class: 'chips' }, chip(running ? 'running' : r.status), r.job.startsWith('@') ? chip('task') : h('a', { href: `#/job/${enc(r.job)}` }, `job ${r.job}`)),
-      running ? [btn('Stop', () => stopRun({ run: r.id, title }), 'danger')] : [], h('a', { href: '#/activity' }, 'Activity')));
+      running ? [btn('Stop', () => stopRun({ run: r.id, title }), 'danger')] : again(d), h('a', { href: '#/activity' }, 'Activity')));
     meta.textContent = `started ${when(r.started)} · ${running ? `running for ${dur(now() - r.started)}` : `took ${dur((r.ended || r.started) - r.started)}`}`;
     progress.hidden = !(running && lastProgress);
     progress.textContent = lastProgress || '';

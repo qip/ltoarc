@@ -101,9 +101,21 @@ pub struct BackupArgs {
     /// Chunk size (default 16MiB).
     #[arg(long)]
     pub chunk_size: Option<String>,
-    /// Memory buffer between readers and the drive (default: 8GiB or a quarter of free memory).
+    /// Memory buffer between readers and the drive (default: [backup] buffer in the config,
+    /// else a quarter of free memory, up to 32GiB). Bursts stop the drive once per buffer-full.
     #[arg(long)]
     pub buffer: Option<String>,
+    /// A folder on a fast drive (an SSD) to spool to while the drive stands between bursts:
+    /// bursts as long as memory and spool hold (default: [backup] spool in the config).
+    #[arg(long)]
+    pub spool: Option<PathBuf>,
+    /// How much of the spool folder to use (default: [backup] spool_size, else half its free
+    /// space).
+    #[arg(long)]
+    pub spool_size: Option<String>,
+    /// No spool, even if the config sets one.
+    #[arg(long)]
+    pub no_spool: bool,
     /// Files up to this size are packed together (default 1MiB).
     #[arg(long)]
     pub pack_max: Option<String>,
@@ -116,10 +128,11 @@ pub struct BackupArgs {
     /// Let the drive compress in hardware (default: off).
     #[arg(long)]
     pub drive_compression: bool,
-    /// auto/on: feed the drive steadily at the source's rate, up to its rated speed (speed
-    /// matching when the source is slower); off: bursts as fast as possible.
-    #[arg(long, default_value = "auto")]
-    pub pace: String,
+    /// bursts: the drive writes at full speed while the buffer holds data and starts again once
+    /// it is nearly full after running dry (the least shoe-shining measured); paced: fed at the
+    /// source's rate (speed matching). Default: [backup] pace in the config, else bursts.
+    #[arg(long)]
+    pub pace: Option<String>,
     /// full; incremental (changes since the job's last session); differential (since its
     /// last full one); append (only files the job never archived: dash cams, logs).
     /// Anything but full needs --job.
@@ -162,6 +175,9 @@ pub struct BackupArgs {
     /// database; assumed current). Refines the pacing decision.
     #[arg(long)]
     pub plan: Option<String>,
+    /// Leave the cartridges in the drives when done (default: each goes back to its slot).
+    #[arg(long)]
+    pub keep_loaded: bool,
 }
 
 #[derive(Args)]
@@ -245,6 +261,30 @@ impl Printer {
                     while samples.len() > 2 && now.duration_since(samples[1].0) >= Duration::from_secs(3) {
                         samples.pop_front();
                     }
+                    // Changes of the paced rate, as they happen.
+                    if let Some(m) = &meter {
+                        let notes = std::mem::take(&mut *m.notes.lock().unwrap_or_else(|e| e.into_inner()));
+                        if !notes.is_empty() {
+                            let _term = crate::ui::TERM.lock().unwrap_or_else(|e| e.into_inner());
+                            crate::ui::clear_bar();
+                            for n in notes {
+                                eprintln!("  {n}");
+                            }
+                        }
+                        let events = std::mem::take(&mut *m.events.lock().unwrap_or_else(|e| e.into_inner()));
+                        if !events.is_empty() {
+                            let lanes = m.rings.load(Ordering::Relaxed);
+                            let _term = crate::ui::TERM.lock().unwrap_or_else(|e| e.into_inner());
+                            crate::ui::clear_bar();
+                            for (lane, c) in events {
+                                if lanes > 1 {
+                                    eprintln!("  lane {}: {c}", lane + 1);
+                                } else {
+                                    eprintln!("  {c}");
+                                }
+                            }
+                        }
+                    }
                     if now.duration_since(last) < every {
                         continue;
                     }
@@ -261,6 +301,13 @@ impl Printer {
                             let cap = m.capacity.load(Ordering::Relaxed).max(1);
                             ((written - w0) as f64 / span, written, m.buffered.load(Ordering::Relaxed) as f64 / cap as f64)
                         }),
+                        // With one drive: with several, each sees its share of the source.
+                        free: meter
+                            .as_ref()
+                            .filter(|m| m.rings.load(Ordering::Relaxed) == 1)
+                            .map(|m| m.free_rate.load(Ordering::Relaxed))
+                            .filter(|r| *r > 0)
+                            .map(|r| r as f64),
                     };
                     let _term = crate::ui::TERM.lock().unwrap_or_else(|e| e.into_inner());
                     if tty {
@@ -300,6 +347,8 @@ struct Status {
     now_rate: f64,
     /// (bytes per second the drives took over the last 3 s, bytes they took, buffer fill).
     tape: Option<(f64, u64, f64)>,
+    /// What the source delivered when it last ran free of the buffer (bytes/s).
+    free: Option<f64>,
 }
 
 impl Status {
@@ -309,10 +358,11 @@ impl Status {
 
     fn tape_text(&self) -> Option<String> {
         self.tape.map(|(rate, written, fill)| {
+            let free = self.free.map(|f| format!(", source up to {:.0} MB/s", f / 1e6)).unwrap_or_default();
             if written == 0 {
-                format!("tape starting, buffer {:.0}%", fill * 100.0)
+                format!("tape starting, buffer {:.0}%{free}", fill * 100.0)
             } else {
-                format!("tape {:.0} MB/s, buffer {:.0}%", rate / 1e6, fill * 100.0)
+                format!("tape {:.0} MB/s, buffer {:.0}%{free}", rate / 1e6, fill * 100.0)
             }
         })
     }
@@ -389,6 +439,10 @@ impl Progress for Printer {
         crate::note!("warning: {msg}");
     }
 
+    fn note(&mut self, msg: &str) {
+        crate::note!("  {msg}");
+    }
+
     fn volume(&mut self, barcode: &str, copy: u8, seq: u32) {
         if seq > 1 {
             let of = if self.copies || copy > 1 { format!("copy {copy}") } else { "the session".into() };
@@ -461,9 +515,10 @@ pub fn backup(ctx: &Ctx, a: BackupArgs) -> Result<()> {
     if let Some(cs) = &a.chunk_size {
         opts.chunk_size = parse_size(cs)? as usize;
     }
-    if let Some(b) = &a.buffer {
+    if let Some(b) = a.buffer.as_ref().or(ctx.backup.buffer.as_ref()) {
         opts.ring = ltoarc_engine::ringbuf::Config::new(parse_size(b)?.max(4 << 20));
     }
+    opts.spool = spool_config(a.spool.as_ref().or(ctx.backup.spool.as_ref()).filter(|_| !a.no_spool), a.spool_size.as_ref().or(ctx.backup.spool_size.as_ref()))?;
     if let Some(p) = &a.pack_max {
         opts.pack_max = parse_size(p)?;
     }
@@ -545,12 +600,8 @@ pub fn backup(ctx: &Ctx, a: BackupArgs) -> Result<()> {
     // The sessions this one builds on: with it, they hold what --delete-source may delete.
     let compared = prev.sessions.clone();
     drop(prev);
-    let mode = match a.pace.as_str() {
-        "auto" => ltoarc_engine::plan::PaceMode::Auto,
-        "on" => ltoarc_engine::plan::PaceMode::On,
-        "off" => ltoarc_engine::plan::PaceMode::Off,
-        other => bail!("--pace expects auto, on or off, not '{other}'"),
-    };
+    let pace = a.pace.as_deref().or(ctx.backup.pace.as_deref()).unwrap_or("bursts");
+    let mode = ltoarc_engine::plan::PaceMode::parse(pace).ok_or_else(|| anyhow!("--pace expects bursts or paced, not '{pace}'"))?;
     let mut rates = Vec::new();
     for s in &opts.sources {
         let key = ltoarc_engine::bench::fs_key(s);
@@ -593,11 +644,16 @@ pub fn backup(ctx: &Ctx, a: BackupArgs) -> Result<()> {
     let (decision, rates, rates_from) = tape::pacing(ctx, &d, &media_gen, mode, source_rate.map(|r| r / a.drives.max(1) as f64))?;
     let drive_est = rates.estimate();
     opts.ring.pace = decision.pace;
-    // A source known to outrun the drive needs only a short head start before the drive
-    // starts (about two seconds of drive throughput); otherwise fill half the buffer.
-    if decision.pace.is_none() && source_rate.is_some_and(|r| r >= drive_est) && a.buffer.is_none() {
-        opts.ring.high = opts.ring.high.min((2.0 * drive_est) as u64);
+    // Sizes the first band the source is measured over, before it has been.
+    opts.ring.hint = source_rate.map(|r| r / a.drives.max(1) as f64);
+    // Bursts: the first starts once memory and spool are nearly full (a source known to
+    // outrun the drive needs only a short head start); after running dry the drive starts
+    // again as soon as the source alone keeps up with it.
+    let total = opts.ring.capacity + opts.spool.as_ref().map_or(0, |s| s.size);
+    if decision.pace.is_none() {
+        opts.ring.high = ltoarc_engine::ringbuf::Config::bursts_from(total, source_rate.map(|r| r / a.drives.max(1) as f64), drive_est);
     }
+    opts.ring.drive_rate = Some(drive_est);
     if let Some(p) = &plan {
         let eta = source_rate.map(|r| p.bytes() as f64 / r.min(drive_est)).unwrap_or(p.bytes() as f64 / drive_est);
         println!(
@@ -610,6 +666,11 @@ pub fn backup(ctx: &Ctx, a: BackupArgs) -> Result<()> {
         );
     }
     println!("pace      {}", decision.reason);
+    println!(
+        "buffer    {} in memory{}",
+        human(opts.ring.capacity),
+        opts.spool.as_ref().map(|s| format!(" + {} spooled in {}", human(s.size), s.dir.display())).unwrap_or_default()
+    );
     println!(
         "drive     rated {:.0} MB/s (planned at {:.0}), speed matching down to {:.0} MB/s{} ({rates_from}{})",
         rates.rated / 1e6,
@@ -919,6 +980,28 @@ fn writer_line(w: &ltoarc_engine::ringbuf::WriterStats, secs: f64) -> String {
     )
 }
 
+/// The spool for a backup: `dir` (made if missing), `size` of it or half its free space.
+pub fn spool_config(dir: Option<&PathBuf>, size: Option<&String>) -> Result<Option<ltoarc_engine::spool::SpoolConfig>> {
+    let Some(dir) = dir else { return Ok(None) };
+    std::fs::create_dir_all(dir).with_context(|| format!("spool folder {}", dir.display()))?;
+    let size = match size {
+        Some(s) => parse_size(s)?,
+        None => free_space(dir)? / 2,
+    };
+    Ok(Some(ltoarc_engine::spool::SpoolConfig { dir: dir.clone(), size }))
+}
+
+/// Bytes free for unprivileged users on the filesystem of `path`.
+pub fn free_space(path: &Path) -> Result<u64> {
+    let c = std::ffi::CString::new(path.as_os_str().as_bytes())?;
+    // SAFETY: statvfs fills `st`; `c` is a valid NUL-terminated path.
+    let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::statvfs(c.as_ptr(), &mut st) } != 0 {
+        return Err(std::io::Error::last_os_error()).with_context(|| format!("free space of {}", path.display()));
+    }
+    Ok(st.f_bavail as u64 * st.f_frsize as u64)
+}
+
 /// "90s", "10m", "2h", "1d" (or plain seconds).
 pub fn parse_duration(s: &str) -> Result<Duration> {
     let s = s.trim();
@@ -1070,6 +1153,9 @@ pub struct RestoreArgs {
     /// Read at full speed in bursts, instead of slowing the drive to the restore's pace.
     #[arg(long)]
     pub no_pace: bool,
+    /// Leave the cartridges in the drives when done (default: each goes back to its slot).
+    #[arg(long)]
+    pub keep_loaded: bool,
     #[command(flatten)]
     pub view: ViewArgs,
 }
@@ -1133,6 +1219,9 @@ pub fn restore(ctx: &Ctx, a: RestoreArgs) -> Result<()> {
         rep.verified_hashes
     );
     println!("drive     {}", rep.read.describe());
+    for l in rep.read.pace_lines() {
+        println!("          {l}");
+    }
     for w in rep.warnings.iter().take(20) {
         crate::note!("warning: {w}");
     }
@@ -1150,7 +1239,7 @@ pub fn read_pace(ctx: &Ctx, d: &ltoarc_catalog::DriveRow, v: &ltoarc_catalog::Vo
     if no_pace {
         return Ok(None);
     }
-    let (_, rates, _) = tape::pacing(ctx, d, v.generation.as_deref().unwrap_or(""), ltoarc_engine::plan::PaceMode::Off, None)?;
+    let (_, rates, _) = tape::pacing(ctx, d, v.generation.as_deref().unwrap_or(""), ltoarc_engine::plan::PaceMode::Bursts, None)?;
     // Reads stream at any rate on the drives measured (no stops even far below the slowest
     // write speed), so a gap in write speed matching does not apply.
     Ok(Some(ltoarc_engine::ringbuf::Pace { gap: None, ..rates.pace() }))
@@ -1160,8 +1249,17 @@ pub fn verify(ctx: &Ctx, barcode: &str, drive: Option<&str>, no_pace: bool) -> R
     let v = ctx.volume(barcode)?;
     let (d, mut dr) = tape::load(ctx, barcode, drive)?;
     crate::note!("verifying {barcode} in drive {} ...", d.name);
+    // What the session streams hold on the cartridge, for the percentage.
+    let block = v.block_size.unwrap_or(1 << 20).max(1) as u64;
+    let total: u64 = ctx.cat.volume_sessions(v.id)?.iter().filter_map(|sv| sv.end_object.map(|e| (e - sv.start_object + 1).max(0) as u64 * block)).sum();
+    // Progress as a backup shows it: files checked, data read, the drive's rate and the
+    // read-ahead's fill.
+    let meter = Arc::new(ltoarc_engine::ringbuf::Meter::default());
+    let mut p = Printer::start(Some(total).filter(|t| *t > 0), Some(meter.clone()));
     let start = Instant::now();
-    let r = verify::verify_volume_paced(&ctx.cat, &mut *dr, &v, &ctx.keys, read_pace(ctx, &d, &v, no_pace)?)?;
+    let r = verify::verify_volume_with(&ctx.cat, &mut *dr, &v, &ctx.keys, read_pace(ctx, &d, &v, no_pace)?, &mut p, Some(meter));
+    drop(p);
+    let r = r?;
     ctx.snapshot(&d, &mut *dr, Some(barcode), "verify");
     println!(
         "{} sessions, {} files, {} chunks, {} read ({:.1} MB/s overall); {} file hashes and {} catalog(s) checked",
@@ -1174,7 +1272,12 @@ pub fn verify(ctx: &Ctx, barcode: &str, drive: Option<&str>, no_pace: bool) -> R
         r.catalogs
     );
     println!("drive     {}", r.read.describe());
+    for l in r.read.pace_lines() {
+        println!("          {l}");
+    }
     ctx.cat.log_event("verify", barcode, &format!("{} errors, {} missing chunks", r.errors.len(), r.missing))?;
+    // The cartridge's latest verify figures, which the web interface shows.
+    ctx.cat.add_benchmark("verify", barcode, &verify_stats(&r, &d.name, start.elapsed().as_secs_f64()))?;
     if r.errors.is_empty() && r.missing == 0 {
         ctx.cat.set_verified(v.id, ltoarc_catalog::now())?;
     }
@@ -1186,6 +1289,26 @@ pub fn verify(ctx: &Ctx, barcode: &str, drive: Option<&str>, no_pace: bool) -> R
     }
     println!("{barcode}: OK");
     Ok(())
+}
+
+/// What a verify found and how the drive read, in the drive's own terms (IBM LP 37h): stops,
+/// thrashing (time accelerating, decelerating or backhitching), the host held off (a full or
+/// empty buffer), wraps, speed changes, error recovery retries.
+fn verify_stats(r: &verify::Report, drive: &str, secs: f64) -> serde_json::Value {
+    let m = r.read.drive;
+    serde_json::json!({
+        "drive": drive, "seconds": secs, "bytes": r.bytes, "read_bytes": r.read.bytes,
+        "mbps": r.read.bytes as f64 / r.read.secs.max(1e-3) / 1e6,
+        "sessions": r.sessions, "files": r.files, "errors": r.errors.len(), "missing": r.missing,
+        "ok": r.errors.is_empty() && r.missing == 0,
+        "locates": r.read.locates, "readahead_full": r.read.pauses, "matched_mbps": r.read.matched.average().map(|x| x / 1e6),
+        "stops": m.map(|m| m.cycles.saturating_sub(r.read.locates)),
+        "thrashing_seconds": m.and_then(|m| m.thrash_secs), "ratios_disagree": m.map(|m| m.disagree),
+        "useful_seconds": m.and_then(|m| m.useful_secs), "unheld_seconds": m.map(|m| m.unheld_secs),
+        "holdoffs": m.map(|m| m.holdoffs), "held_seconds": m.map(|m| m.held_secs),
+        "wraps": m.map(|m| m.wraps), "speed_changes": m.map(|m| m.speed_changes), "speed_forced": m.map(|m| m.speed_forced),
+        "retries": m.and_then(|m| m.retries),
+    })
 }
 
 pub fn scan(ctx: &Ctx, barcode: &str, replace: bool, drive: Option<&str>) -> Result<()> {
@@ -1264,8 +1387,8 @@ pub fn calibrate(ctx: &Ctx, a: &CalibrateArgs) -> Result<()> {
             r.read_mbps,
             human(r.bytes),
             r.block_size / 1024,
-            match r.write_cycles {
-                Some(c) => format!("; {c} tape start/stop cycle(s)"),
+            match &r.motion {
+                Some(m) => format!("; drive: {}", m.describe_write(r.bytes)),
                 None => String::new(),
             }
         );
@@ -1275,12 +1398,21 @@ pub fn calibrate(ctx: &Ctx, a: &CalibrateArgs) -> Result<()> {
             if r.via_st { "st" } else { "sg" }
         );
         if !r.sweep.is_empty() {
-            println!("  sweep (each rate from a standstill to a standstill; pauses counted by the drive):");
-            let secs = sweep.map_or(30.0, |s| s.secs);
-            for (rate, cycles, pauses) in &r.sweep {
-                let verdict = if *pauses <= ltoarc_engine::calibrate::SWEEP_PAUSES_OK { "streams" } else { "pauses" };
-                let per_gb = *pauses as f64 / (rate * secs / 1000.0);
-                println!("    {rate:5.0} MB/s: {pauses:3} pause(s) ({per_gb:4.1} per GB), {cycles} tape start(s)  {verdict}");
+            println!(
+                "  sweep (each rate from a standstill to a standstill; thrashing = time accelerating, decelerating or backhitching, as the drive counts it; streams up to {:.0}%):",
+                ltoarc_engine::calibrate::SWEEP_THRASH_OK * 100.0
+            );
+            for st in &r.sweep {
+                let m = &st.motion;
+                let thrash = match (m.thrash_secs, m.thrash_share()) {
+                    (Some(t), Some(sh)) => format!("thrashing {t:5.1} s ({:4.1}%)", sh * 100.0),
+                    _ => "thrashing not reported".into(),
+                };
+                let verdict = if st.streams() { "streams" } else { "thrashes" };
+                println!(
+                    "    {:5.0} MB/s: {thrash}, host held off {} time(s) ({:.1} s), {} write cycle(s)  {verdict}",
+                    st.mbps, m.holdoffs, m.held_secs, m.cycles
+                );
             }
         }
         let floor = r.floor_mbps.unwrap_or(r.steady_write_mbps / 3.0);
@@ -1293,10 +1425,26 @@ pub fn calibrate(ctx: &Ctx, a: &CalibrateArgs) -> Result<()> {
                 // [rates] takes one range, or two with the gap between: the slowest and the fastest.
                 let pick: Vec<(f64, f64)> = if rs.len() > 2 { vec![rs[0], rs[rs.len() - 1]] } else { rs.to_vec() };
                 let generation = v.generation.as_deref().unwrap_or("LTO-?");
-                println!("  for the config (the slowest step tried was {:.0} MB/s; the drive may go lower):", r.sweep.last().map_or(0.0, |s| s.0));
+                println!("  for the config (the slowest step tried was {:.0} MB/s; the drive may go lower):", r.sweep.last().map_or(0.0, |s| s.mbps));
                 println!("    [rates.\"{}\"]", d.product.trim());
                 println!("    {generation} = \"{}\"", fmt(&pick));
             }
+        }
+        // Shoe-shining per GB at full speed, per stop of a burst, and per GB at each paced rate.
+        let gb = |b: f64| b / 1e9;
+        let full = r.motion.as_ref().and_then(|m| m.thrash_secs).map(|t| t / gb(r.bytes as f64).max(1e-3));
+        let per_stop = match (&r.stops, full) {
+            (Some((n, bytes, m)), Some(f)) => m.thrash_secs.map(|t| ((t - f * gb(*bytes as f64)) / *n as f64).max(0.0)),
+            _ => None,
+        };
+        let secs = sweep.map_or(30.0, |s| s.secs);
+        let paced: Vec<(f64, f64)> = r.sweep.iter().filter_map(|st| st.motion.thrash_secs.map(|t| (st.mbps, t / gb(st.mbps * 1e6 * secs).max(1e-3)))).collect();
+        if let (Some(f), Some(p)) = (full, per_stop) {
+            println!("  shoe-shining (time accelerating, decelerating or backhitching): {f:.2} s per GB at full speed; {p:.1} s per stop of a burst");
+            println!("  so bursts cost about {:.2} s per GB with an 8 GiB buffer, {:.2} with 32 GiB (more with a spool: less)", f + p / gb(8.0 * (1u64 << 30) as f64), f + p / gb(32.0 * (1u64 << 30) as f64));
+        }
+        for (mbps, s) in &paced {
+            println!("    paced at {mbps:5.0} MB/s: {s:.2} s per GB");
         }
         let bench = ltoarc_engine::bench::DriveBench {
             generation: v.generation.clone().unwrap_or_default(),
@@ -1304,6 +1452,9 @@ pub fn calibrate(ctx: &Ctx, a: &CalibrateArgs) -> Result<()> {
             read_mbps: r.read_mbps,
             floor_mbps: floor,
             floor_measured: r.floor_mbps.is_some(),
+            thrash_full_per_gb: full,
+            thrash_per_stop: per_stop,
+            thrash_paced: paced,
         };
         ctx.cat.add_benchmark("drive", &drive_bench_key(&d.serial, v.generation.as_deref()), &bench)?;
         println!(
@@ -1425,6 +1576,9 @@ pub struct CopyArgs {
     /// Show which destination cartridges the copy would use, then stop.
     #[arg(long)]
     pub dry_run: bool,
+    /// Leave the cartridges in the drives when done (default: each goes back to its slot).
+    #[arg(long)]
+    pub keep_loaded: bool,
 }
 
 /// `ltoarc copy --from-source`: another copy of sessions from the files on disk.
@@ -1470,13 +1624,13 @@ fn copy_from_source(ctx: &Ctx, a: &CopyArgs) -> Result<()> {
         ring = ltoarc_engine::ringbuf::Config::new(parse_size(b)?.max(4 << 20));
     }
     let fo = backup::from_source::FromSourceOptions { ring, keys: ctx.keys.clone(), zstd_level: None };
-    let mut set = tape::TapeSet { ctx, drives: vec![dd.clone()], rest: queue, pool, mode: ltoarc_engine::plan::PaceMode::Auto, source_rate: None, overwrite: a.overwrite };
+    let mut set = tape::TapeSet { ctx, drives: vec![dd.clone()], rest: queue, pool, mode: ltoarc_engine::plan::PaceMode::Bursts, source_rate: None, overwrite: a.overwrite };
     let mut cur_drive = dd;
     let mut failed = 0;
     for s in sessions {
         let to_copy = ctx.cat.session_volumes(s.id)?.iter().map(|sv| sv.copy).max().unwrap_or(0) + 1;
         let generation = dvol.generation.clone().unwrap_or_default();
-        let (decision, _, _) = tape::pacing(ctx, &cur_drive, &generation, ltoarc_engine::plan::PaceMode::Auto, None)?;
+        let (decision, _, _) = tape::pacing(ctx, &cur_drive, &generation, ltoarc_engine::plan::PaceMode::Bursts, None)?;
         println!("copying session {} from the source files as copy {to_copy} in drive {}", &s.uuid[..8], cur_drive.name);
         let start = Instant::now();
         let mut p = Printer::new();
@@ -1614,8 +1768,8 @@ pub fn copy(ctx: &Ctx, a: CopyArgs) -> Result<()> {
     // Speed matching: the faster drive runs at the slower one's pace, within its own
     // speed-matching range, so neither stops; the buffers only absorb variation.
     let src_gen = first_src.generation.clone().unwrap_or_default();
-    let (_, src_rates, _) = tape::pacing(ctx, &sd, &src_gen, ltoarc_engine::plan::PaceMode::Off, None)?;
-    let (_, dst_rates, _) = tape::pacing(ctx, &dd, dvol.generation.as_deref().unwrap_or(""), ltoarc_engine::plan::PaceMode::Off, None)?;
+    let (_, src_rates, _) = tape::pacing(ctx, &sd, &src_gen, ltoarc_engine::plan::PaceMode::Bursts, None)?;
+    let (_, dst_rates, _) = tape::pacing(ctx, &dd, dvol.generation.as_deref().unwrap_or(""), ltoarc_engine::plan::PaceMode::Bursts, None)?;
     let src_rate = Some(src_rates.estimate());
     let matched = src_rates.estimate().min(dst_rates.estimate());
     let mb = |x: f64| x / 1e6;
@@ -1661,7 +1815,7 @@ pub fn copy(ctx: &Ctx, a: CopyArgs) -> Result<()> {
         drives: vec![dd.clone()],
         rest: queue,
         pool,
-        mode: ltoarc_engine::plan::PaceMode::Auto,
+        mode: ltoarc_engine::plan::PaceMode::Bursts,
         source_rate: src_rate,
         overwrite: a.overwrite,
     };
@@ -1669,7 +1823,7 @@ pub fn copy(ctx: &Ctx, a: CopyArgs) -> Result<()> {
     let mut cur_drive = dd;
     for (sid, (from_copy, to_copy, s)) in plan {
         let generation = dvol.generation.clone().unwrap_or_default();
-        let (decision, _, _) = tape::pacing(ctx, &cur_drive, &generation, ltoarc_engine::plan::PaceMode::Auto, src_rate)?;
+        let (decision, _, _) = tape::pacing(ctx, &cur_drive, &generation, ltoarc_engine::plan::PaceMode::Bursts, src_rate)?;
         let start = Instant::now();
         let mut p = Printer::new();
         let c = backup::copy::copy_session(
@@ -1697,6 +1851,9 @@ pub fn copy(ctx: &Ctx, a: CopyArgs) -> Result<()> {
             c.verified
         );
         println!("source    {}: {}", sd.name, c.read.describe());
+        for l in c.read.pace_lines() {
+            println!("          {l}");
+        }
         println!("dest      {}: {}", cur_drive.name, writer_line(&c.writer, secs));
         for e in c.errors.iter().take(10) {
             crate::note!("ERROR: {e}");
@@ -1885,7 +2042,7 @@ pub fn cat(ctx: &Ctx, path: &Path, view: ltoarc_catalog::View, copy: Option<i64>
         let (d, mut drive) = tape::load(ctx, &bc, None)?;
         let v = ctx.volume(&bc)?;
         let pace = read_pace(ctx, &d, &v, false)?;
-        restore::read_volume(&mut *drive, &bc, &ps, restore::default_read_buffer(), pace, &deks, &mut errors, &mut |_, offset, data| {
+        restore::read_volume(&mut *drive, &bc, v.uuid.as_deref(), &ps, restore::default_read_buffer(), pace, &deks, &mut errors, &mut |_, offset, data| {
             if offset < at {
                 bail!("the file's data is not stored in order; use `ltoarc restore` instead");
             }
@@ -1930,7 +2087,7 @@ mod tests {
     use super::*;
 
     fn status() -> Status {
-        Status { elapsed: 100.0, files: 812, raw: 28_100_000_000, total: Some(66_900_000_000), now_rate: 296e6, tape: Some((300e6, 27_000_000_000, 0.61)) }
+        Status { elapsed: 100.0, files: 812, raw: 28_100_000_000, total: Some(66_900_000_000), now_rate: 296e6, tape: Some((300e6, 27_000_000_000, 0.61)), free: None }
     }
 
     #[test]
@@ -1952,5 +2109,8 @@ mod tests {
     fn progress_line_for_logs() {
         let l = status().line();
         assert_eq!(l, "  812 entries, 28.1 GB of 66.9 GB (42%), 281.0 MB/s (now 296.0), tape 300 MB/s, buffer 61%");
+        // Once the source has been measured running free.
+        let l = Status { free: Some(412e6), ..status() }.line();
+        assert!(l.ends_with("tape 300 MB/s, buffer 61%, source up to 412 MB/s"), "{l}");
     }
 }

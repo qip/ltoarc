@@ -212,6 +212,15 @@ pub struct View {
     pub session: Option<i64>,
 }
 
+/// What a folder holds, summed up ([`Catalog::summarize`]).
+#[derive(Debug, Clone, Default)]
+pub struct FolderSummary {
+    /// (session id, files, bytes of files, entries)
+    pub sessions: Vec<(i64, i64, i64, i64)>,
+    /// (copy, barcode, files, bytes)
+    pub tapes: Vec<(i64, String, i64, i64)>,
+}
+
 /// Objects a view shows. A file cut short (`truncated`: its session ran out of tape or was
 /// interrupted) shows only when its session is asked for; otherwise the newest complete
 /// version stands.
@@ -586,19 +595,31 @@ impl Catalog {
 
     pub fn insert_hash(&self, object_id: i64, h: &HashRow) -> Result<()> {
         self.conn
+            .prepare_cached("INSERT OR IGNORE INTO hash_types (profile, kind, algo) VALUES (?1, ?2, ?3)")?
+            .execute(params![h.profile, h.kind, h.algo])?;
+        // One hash per profile and object, as before the types had a table of their own.
+        self.conn
             .prepare_cached(
-                "INSERT OR REPLACE INTO object_hashes (object_id, profile, kind, algo, digest) VALUES (?1, ?2, ?3, ?4, ?5)",
+                "DELETE FROM object_hashes WHERE object_id = ?1
+                   AND type IN (SELECT id FROM hash_types WHERE profile = ?2 AND NOT (kind = ?3 AND algo = ?4))",
             )?
-            .execute(params![object_id, h.profile, h.kind, h.algo, h.digest])?;
+            .execute(params![object_id, h.profile, h.kind, h.algo])?;
+        self.conn
+            .prepare_cached(
+                "INSERT OR REPLACE INTO object_hashes (object_id, type, digest)
+                 SELECT ?1, id, ?5 FROM hash_types WHERE profile = ?2 AND kind = ?3 AND algo = ?4",
+            )?
+            .execute(params![object_id, h.profile, h.kind, h.algo, digest_value(&h.digest)])?;
         Ok(())
     }
 
     pub fn hashes(&self, object_id: i64) -> Result<Vec<HashRow>> {
-        let mut st = self
-            .conn
-            .prepare_cached("SELECT profile, kind, algo, digest FROM object_hashes WHERE object_id = ?1 ORDER BY profile")?;
+        let mut st = self.conn.prepare_cached(
+            "SELECT t.profile, t.kind, t.algo, h.digest FROM object_hashes h JOIN hash_types t ON t.id = h.type
+             WHERE h.object_id = ?1 ORDER BY t.profile",
+        )?;
         Ok(st
-            .query_map([object_id], |r| Ok(HashRow { profile: r.get(0)?, kind: r.get(1)?, algo: r.get(2)?, digest: r.get(3)? }))?
+            .query_map([object_id], |r| Ok(HashRow { profile: r.get(0)?, kind: r.get(1)?, algo: r.get(2)?, digest: digest_text(r, 3)? }))?
             .collect::<rusqlite::Result<_>>()?)
     }
 
@@ -814,6 +835,60 @@ impl Catalog {
         Ok(out)
     }
 
+    /// For each child of `parent`: the session (in view) that backed up anything at or under it
+    /// last, and when. A folder record stays with the session that first saw the folder as it is,
+    /// so its own session says little about when what it holds was backed up.
+    pub fn last_backups(&self, parent: i64, view: View) -> Result<HashMap<i64, (i64, i64)>> {
+        let sql = format!(
+            "WITH RECURSIVE sub(id, top) AS (SELECT id, id FROM paths WHERE parent = ?1
+               UNION ALL SELECT p.id, sub.top FROM paths p JOIN sub ON p.parent = sub.id)
+             SELECT sub.top, o.session_id, MAX(s.started)
+             FROM sub JOIN objects o ON o.path_id = sub.id JOIN sessions s ON s.id = o.session_id
+             WHERE {VISIBLE} GROUP BY sub.top"
+        );
+        let mut st = self.conn.prepare(&sql)?;
+        let rows = st.query_map(
+            params![parent, None::<i64>, None::<i64>, None::<i64>, None::<i64>, None::<i64>, None::<i64>, None::<i64>, view.as_of, view.session],
+            |r| Ok((r.get::<_, i64>(0)?, (r.get::<_, i64>(1)?, r.get::<_, i64>(2)?))),
+        )?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// What the folder `prefix` holds in `view`, summed up in the database (nothing per entry
+    /// comes back): per session, (session id, files, bytes of files, entries) of the versions
+    /// it shows; per cartridge, (copy, barcode, files with data on it, their bytes).
+    pub fn summarize(&self, prefix: i64, view: View) -> Result<FolderSummary> {
+        // The whole archive needs no walk down the folder tree (a million paths, in one
+        // catalog tried, for a view of one session).
+        let under = if prefix == ROOT_PATH { "?1 = ?1" } else { "o.path_id IN (SELECT id FROM sub)" };
+        // A view of one session reads only its objects (by index; VISIBLE alone cannot).
+        let under = if view.session.is_some() { format!("o.session_id = ?10 AND {under}") } else { under.to_string() };
+        let latest = format!(
+            "WITH RECURSIVE sub(id) AS (SELECT ?1 UNION ALL SELECT p.id FROM paths p JOIN sub ON p.parent = sub.id),
+             latest AS (SELECT * FROM (
+               SELECT o.id, o.kind, o.size, o.session_id, COALESCE(o.data_from, o.id) AS data,
+                 ROW_NUMBER() OVER (PARTITION BY o.path_id ORDER BY s.started DESC, o.id DESC) AS rn
+               FROM objects o JOIN sessions s ON s.id = o.session_id
+               WHERE {under} AND {VISIBLE}
+             ) WHERE rn = 1 AND kind != 'whiteout')"
+        );
+        let args = params![prefix, None::<i64>, None::<i64>, None::<i64>, None::<i64>, None::<i64>, None::<i64>, None::<i64>, view.as_of, view.session];
+        let mut st = self.conn.prepare(&format!(
+            "{latest} SELECT session_id, SUM(kind = 'file'), SUM(CASE WHEN kind = 'file' THEN size ELSE 0 END), COUNT(*)
+             FROM latest GROUP BY session_id"
+        ))?;
+        let sessions = st.query_map(args, |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?.collect::<rusqlite::Result<_>>()?;
+        let mut st = self.conn.prepare(&format!(
+            "{latest} SELECT copy, barcode, COUNT(*), SUM(size) FROM (
+               SELECT l.id, l.size, p.copy, v.barcode FROM latest l
+               JOIN chunks c ON c.object_id = l.data JOIN placements p ON p.chunk_id = c.id JOIN volumes v ON v.id = p.volume_id
+               WHERE l.kind = 'file' GROUP BY l.id, p.copy, v.id)
+             GROUP BY copy, barcode ORDER BY copy, barcode"
+        ))?;
+        let tapes = st.query_map(args, |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?.collect::<rusqlite::Result<_>>()?;
+        Ok(FolderSummary { sessions, tapes })
+    }
+
     /// Latest visible version of one path.
     pub fn latest(&self, path_id: i64, view: View) -> Result<Option<ObjectRow>> {
         let sql = format!(
@@ -901,6 +976,30 @@ impl Catalog {
         Ok(st.query_map([object_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?.collect::<rusqlite::Result<_>>()?)
     }
 
+    /// The cartridges holding each object's data (a reference's: its data object's), by
+    /// object id: (copy, barcode), by copy and then in the order they were written. Objects
+    /// with no data on tape (folders, links, empty files) are left out.
+    pub fn objects_volumes(&self, ids: &[i64]) -> Result<HashMap<i64, Vec<(i64, String)>>> {
+        let mut out: HashMap<i64, Vec<(i64, String)>> = HashMap::new();
+        for batch in ids.chunks(500) {
+            let marks = vec!["?"; batch.len()].join(",");
+            let mut st = self.conn.prepare(&format!(
+                "SELECT o.id, p.copy, v.barcode, MIN(p.block)
+                 FROM objects o JOIN chunks c ON c.object_id = COALESCE(o.data_from, o.id)
+                 JOIN placements p ON p.chunk_id = c.id JOIN volumes v ON v.id = p.volume_id
+                 WHERE o.id IN ({marks})
+                 GROUP BY o.id, p.copy, v.barcode
+                 ORDER BY o.id, p.copy, MIN(c.seq)"
+            ))?;
+            let rows = st.query_map(rusqlite::params_from_iter(batch.iter()), |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, String>(2)?)))?;
+            for row in rows {
+                let (id, copy, barcode) = row?;
+                out.entry(id).or_default().push((copy, barcode));
+            }
+        }
+        Ok(out)
+    }
+
     // --- incremental sessions, references, retention ------------------------------------
 
     /// A second connection to the same catalog file, for reading while this one writes
@@ -947,10 +1046,13 @@ impl Catalog {
         }
         let ids = sessions.iter().map(|i| i.to_string()).collect::<Vec<_>>().join(",");
         let mut st = self.conn.prepare(&format!(
-            "SELECT h.object_id, h.profile, h.kind, h.algo, h.digest FROM object_hashes h JOIN objects o ON o.id = h.object_id
+            "SELECT h.object_id, t.profile, t.kind, t.algo, h.digest
+             FROM object_hashes h JOIN hash_types t ON t.id = h.type JOIN objects o ON o.id = h.object_id
              WHERE o.session_id IN ({ids})"
         ))?;
-        let rows = st.query_map([], |r| Ok((r.get::<_, i64>(0)?, HashRow { profile: r.get(1)?, kind: r.get(2)?, algo: r.get(3)?, digest: r.get(4)? })))?;
+        let rows = st.query_map([], |r| {
+            Ok((r.get::<_, i64>(0)?, HashRow { profile: r.get(1)?, kind: r.get(2)?, algo: r.get(3)?, digest: digest_text(r, 4)? }))
+        })?;
         for row in rows {
             let (id, h) = row?;
             out.entry(id).or_default().push(h);
@@ -973,15 +1075,16 @@ impl Catalog {
     /// the data, that object's session uuid).
     pub fn find_content(&self, algo: &str, digest: &str, size: i64, copy: i64) -> Result<Option<(ObjectRow, String)>> {
         let sql = format!(
-            "SELECT {OBJECT_COLS}, s.uuid FROM object_hashes h JOIN objects o ON o.id = h.object_id JOIN sessions s ON s.id = o.session_id
-             WHERE h.algo = ?1 AND h.digest = ?2 AND o.size = ?3 AND o.kind = 'file' AND o.status = 'ok' AND o.data_from IS NULL
+            "SELECT {OBJECT_COLS}, s.uuid FROM object_hashes h JOIN hash_types t ON t.id = h.type
+               JOIN objects o ON o.id = h.object_id JOIN sessions s ON s.id = o.session_id
+             WHERE substr(h.digest, 1, 8) = substr(?2, 1, 8) AND h.digest = ?2 AND t.algo = ?1 AND o.size = ?3 AND o.kind = 'file' AND o.status = 'ok' AND o.data_from IS NULL
                AND s.status IN ('complete', 'partial') AND s.expired_at IS NULL
              ORDER BY s.started DESC LIMIT 8"
         );
         let found: Vec<(ObjectRow, String)> = self
             .conn
             .prepare_cached(&sql)?
-            .query_map(params![algo, digest, size], |r| Ok((object_row(r)?, r.get(23)?)))?
+            .query_map(params![algo, digest_value(digest), size], |r| Ok((object_row(r)?, r.get(23)?)))?
             .collect::<rusqlite::Result<_>>()?;
         for (o, uuid) in found {
             if self.placed(o.id, copy)? {
@@ -1125,6 +1228,7 @@ impl Catalog {
                  INSERT INTO v.session_volumes SELECT * FROM session_volumes
                    WHERE session_id IN (SELECT id FROM export_sessions);
                  INSERT INTO v.objects SELECT * FROM objects WHERE session_id IN (SELECT id FROM export_sessions);
+                 INSERT OR IGNORE INTO v.hash_types SELECT * FROM hash_types;
                  INSERT INTO v.object_hashes SELECT h.* FROM object_hashes h JOIN v.objects o ON o.id = h.object_id;
                  INSERT INTO v.chunks SELECT c.* FROM chunks c JOIN v.objects o ON o.id = c.object_id;
                  INSERT INTO v.placements SELECT p.* FROM placements p JOIN v.chunks c ON c.id = p.chunk_id;
@@ -1144,6 +1248,70 @@ impl Catalog {
         result
     }
 }
+
+/// A digest as stored: lowercase hex as the bytes it spells (half the size), anything else
+/// as the text it is.
+fn digest_value(digest: &str) -> rusqlite::types::Value {
+    let hex = !digest.is_empty() && digest.len() % 2 == 0 && digest.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+    if !hex {
+        return rusqlite::types::Value::Text(digest.to_string());
+    }
+    let nibble = |b: u8| if b <= b'9' { b - b'0' } else { b - b'a' + 10 };
+    rusqlite::types::Value::Blob(digest.as_bytes().chunks(2).map(|p| nibble(p[0]) << 4 | nibble(p[1])).collect())
+}
+
+/// A stored digest back as text (see [`digest_value`]).
+fn digest_text(r: &Row, i: usize) -> rusqlite::Result<String> {
+    use rusqlite::types::ValueRef;
+    Ok(match r.get_ref(i)? {
+        ValueRef::Blob(b) => b.iter().map(|x| format!("{x:02x}")).collect(),
+        ValueRef::Text(t) => String::from_utf8_lossy(t).into_owned(),
+        other => return Err(rusqlite::Error::InvalidColumnType(i, "digest".into(), other.data_type())),
+    })
+}
+
+/// Migration v11: hash types in a table of their own, digests as bytes indexed by their first
+/// 8, and placements keyed by (chunk, copy) with no separate row id. The volume index leaves
+/// out the partition so that a record's chunks are found by volume, block and offset alone.
+pub(crate) const MIGRATION_V11: &str = "
+    CREATE TABLE hash_types (
+        id INTEGER PRIMARY KEY,
+        profile TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        algo TEXT NOT NULL,
+        UNIQUE (profile, kind, algo)
+    );
+    INSERT INTO hash_types (profile, kind, algo) SELECT DISTINCT profile, kind, algo FROM object_hashes ORDER BY 1, 2, 3;
+    CREATE TABLE object_hashes_v11 (
+        object_id INTEGER NOT NULL REFERENCES objects(id),
+        type INTEGER NOT NULL REFERENCES hash_types(id),
+        digest BLOB NOT NULL,
+        PRIMARY KEY (object_id, type)
+    ) WITHOUT ROWID;
+    INSERT INTO object_hashes_v11
+      SELECT h.object_id, t.id,
+             CASE WHEN h.digest = '' OR length(h.digest) % 2 OR h.digest GLOB '*[^0-9a-f]*' THEN h.digest
+                  ELSE unhex(h.digest) END
+      FROM object_hashes h JOIN hash_types t USING (profile, kind, algo) ORDER BY 1, 2;
+    DROP TABLE object_hashes;
+    ALTER TABLE object_hashes_v11 RENAME TO object_hashes;
+    CREATE INDEX hashes_by_digest ON object_hashes(substr(digest, 1, 8));
+    CREATE TABLE placements_v11 (
+        chunk_id INTEGER NOT NULL REFERENCES chunks(id),
+        copy INTEGER NOT NULL,
+        volume_id INTEGER NOT NULL REFERENCES volumes(id),
+        partition INTEGER NOT NULL,
+        block INTEGER NOT NULL,
+        offset INTEGER NOT NULL,
+        stored_len INTEGER,
+        PRIMARY KEY (chunk_id, copy)
+    ) WITHOUT ROWID;
+    INSERT INTO placements_v11 SELECT chunk_id, copy, volume_id, partition, block, offset, stored_len
+      FROM placements ORDER BY chunk_id, copy;
+    DROP TABLE placements;
+    ALTER TABLE placements_v11 RENAME TO placements;
+    CREATE INDEX placements_by_volume ON placements(volume_id, block, offset);
+";
 
 /// Migration v2 as one batch: archive tables plus the `labelled` flag on volumes.
 pub(crate) const MIGRATION_V2_ALL: &str = concat!(

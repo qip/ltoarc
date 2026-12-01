@@ -48,7 +48,7 @@ fn scan_register_init_m8_and_stats() {
         .args(["sim", "create"])
         .arg(&world)
         .args(["--drive", "LTO-8", "--drive", "LTO-6:unattached"])
-        .args(["--tapes", "DC8001L8..DC8002L8", "--tapes", "DC7001L7", "--tapes", "DC5001L5", "--capacity", &capacity(128)])
+        .args(["--tapes", "DC8001L8..DC8002L8", "--tapes", "DC7001L7..DC7002L7", "--tapes", "DC5001L5", "--capacity", &capacity(128)])
         .status()
         .unwrap();
     assert!(status.success());
@@ -65,6 +65,11 @@ fn scan_register_init_m8_and_stats() {
     assert!(dry.contains("dry run"));
     assert!(ok(d, &["tape", "list"]).contains("lib1 slot 3"));
 
+    // Asking the drive writes nothing, and the cartridge goes back to its slot.
+    let t = ok(d, &["tape", "m8-test", "DC7001L7"]);
+    assert!(t.contains("M8           eligible") && t.contains("nothing was written"), "{t}");
+    assert!(ok(d, &["tape", "list"]).contains("lib1 slot 3"));
+
     let init = ok(d, &["tape", "init", "DC7001L7", "--m8", "--pool", "dashcam", "--yes"]);
     assert!(init.contains("LTO-7 M8 volume"), "{init}");
     let info = ok(d, &["tape", "info", "DC7001L7"]);
@@ -73,6 +78,7 @@ fn scan_register_init_m8_and_stats() {
 
     // Re-initializing needs --force; M8 conversion is refused once written.
     assert!(fails(d, &["tape", "init", "DC7001L7", "--yes"]).contains("--force"));
+    assert!(ok(d, &["tape", "m8-test", "DC7001L7"]).contains("already M8"));
     ok(d, &["tape", "unload"]);
 
     // LTO-5 media only works in the LTO-6 drive, which is not attached.
@@ -82,8 +88,15 @@ fn scan_register_init_m8_and_stats() {
     // An LTO-8 cartridge cannot become M8.
     assert!(fails(d, &["tape", "init", "DC8001L8", "--m8", "--yes"]).contains("cannot make DC8001L8 an M8"));
     ok(d, &["tape", "init", "DC8001L8", "--pool", "db", "--yes"]);
+    assert!(ok(d, &["tape", "m8-test", "DC8001L8"]).contains("only LTO-7 cartridges can become M8"));
     ok(d, &["tape", "unload", "--slot", "10"]);
     assert!(ok(d, &["tape", "list"]).contains("lib1 slot 10"));
+
+    // Written as a plain LTO-7, a cartridge is no longer new enough to become M8.
+    ok(d, &["tape", "init", "DC7002L7", "--yes"]);
+    let t = ok(d, &["tape", "m8-test", "DC7002L7"]);
+    assert!(t.contains("not eligible: the drive does not count it as new enough"), "{t}");
+    ok(d, &["tape", "unload"]);
 
     let stats = ok(d, &["stats", "drive", "lto8-1", "--history", "20"]);
     assert!(stats.contains("init") && stats.contains("unload"));
@@ -219,14 +232,28 @@ fn cartridge_without_barcode() {
     let src = d.join("src");
     std::fs::create_dir_all(&src).unwrap();
     std::fs::write(src.join("f"), "data").unwrap();
-    ok(d, &["backup", src.to_str().unwrap(), "--tape", "PRGP04"]);
-    let un = ok(d, &["tape", "unload"]);
-    assert!(un.contains("PRGP04 returned to lib1 slot 4"), "{un}");
+    // Done, the backup puts the cartridge back where it came from.
+    let out = ok(d, &["backup", src.to_str().unwrap(), "--tape", "PRGP04"]);
+    assert!(out.contains("put back  PRGP04 in lib1 slot 4"), "{out}");
     let list = ok(d, &["tape", "list"]);
     assert!(list.lines().any(|l| l.starts_with("PRGP04") && l.contains("lib1 slot 4")), "{list}");
     let reg = ok(d, &["tape", "register"]);
     assert!(reg.contains("PRGP04") && !reg.contains("slot 4: cartridge without"), "{reg}");
-    assert!(ok(d, &["verify", "PRGP04"]).contains("PRGP04: OK"));
+    // Renamed, it keeps its sessions and place, and is read under the new name although its
+    // label carries the old one.
+    assert!(fails(d, &["tape", "rename", "DC8001L8", "X1"]).contains("only cartridges named by hand"));
+    assert!(fails(d, &["tape", "rename", "PRGP04", "DC8001L8"]).contains("already the name of another cartridge"));
+    assert!(fails(d, &["tape", "rename", "PRGP04", "A,B"]).contains("a cartridge name is"));
+    let rn = ok(d, &["tape", "rename", "PRGP04", "PRGP09"]);
+    assert!(rn.contains("PRGP04 is now PRGP09") && rn.contains("keep the name PRGP04") && rn.contains("holds 1 session(s)"), "{rn}");
+    assert!(ok(d, &["tape", "list"]).lines().any(|l| l.starts_with("PRGP09") && l.contains("lib1 slot 4")));
+    assert!(ok(d, &["sessions"]).contains("PRGP09"));
+    let back = d.join("back");
+    let s = src.to_str().unwrap();
+    ok(d, &["restore", s, "--to", back.to_str().unwrap(), "--strip-prefix", s]);
+    assert_eq!(std::fs::read(back.join("f")).unwrap(), b"data");
+    ok(d, &["tape", "rename", "PRGP09", "PRGP04"]);
+    assert!(ok(d, &["verify", "PRGP04", "--keep-loaded"]).contains("PRGP04: OK"));
     // Unregistering: a cartridge that holds sessions needs --force, and --yes without a terminal.
     assert!(fails(d, &["tape", "unregister", "PRGP04"]).contains("holds 1 session(s); add --force"));
     let ask = fails(d, &["tape", "unregister", "PRGP04", "--force"]);
@@ -317,6 +344,167 @@ fn move_cartridges_between_slots() {
     assert!(fails(d, &["tape", "move", "DC8003L8", "4"]).contains("tape unload --slot N"));
 }
 
+/// A cartridge without barcode that the robot moved while the catalog was not told (a stop or
+/// crash half-way; here another catalog moves it) is found by the next inventory from where
+/// the library says it came from. One the inventory cannot name, in a slot or an I/E slot, is
+/// recorded as such and named there.
+#[test]
+fn inventory_follows_unrecorded_moves_and_names_strangers() {
+    let tmp = tempfile::tempdir().unwrap();
+    let d = tmp.path();
+    let spec = d.join("spec.toml");
+    let cap = capacity(64);
+    std::fs::write(
+        &spec,
+        format!(
+            r#"
+        [[libraries]]
+        name = "lib1"
+        slots = 8
+        ie_slots = 1
+        drives = [{{ generation = "LTO-8" }}]
+        tapes = [
+          {{ barcode = "DC8001L8", cartridge = "LTO-8", capacity = {cap} }},
+          {{ cartridge = "LTO-7", capacity = {cap}, slot = 3 }},
+          {{ cartridge = "LTO-7", capacity = {cap}, slot = 5 }},
+        ]
+        "#
+        ),
+    )
+    .unwrap();
+    let st = Command::new(env!("CARGO_BIN_EXE_ltoarc")).args(["sim", "create"]).arg(d.join("world")).arg("--spec").arg(&spec).status().unwrap();
+    assert!(st.success());
+    ok(d, &["hw", "scan"]);
+    ok(d, &["tape", "register"]);
+    ok(d, &["tape", "register", "--slot", "4", "--name", "NOLAB4"]);
+    ok(d, &["tape", "register", "--slot", "6", "--name", "NOLAB6"]);
+    let at = |bc: &str| {
+        let list = ok(d, &["tape", "list"]);
+        let l = list.lines().find(|l| l.starts_with(bc)).unwrap_or_else(|| panic!("{bc} not in {list}"));
+        l.split("lib1 ").nth(1).map_or("-".to_string(), |r| r.split("  ").next().unwrap().to_string())
+    };
+    // Another catalog moves NOLAB4 to slot 8; this one is not told.
+    let other = |args: &[&str]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_ltoarc")).arg("--catalog").arg(d.join("other.db")).arg("--sim").arg(d.join("world")).arg("--sim-only").args(args).output().unwrap();
+        assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
+    };
+    other(&["hw", "scan"]);
+    other(&["tape", "register"]);
+    other(&["tape", "register", "--slot", "4", "--name", "X4"]);
+    other(&["tape", "move", "X4", "8"]);
+    let reg = ok(d, &["tape", "register"]);
+    assert!(reg.contains("NOLAB4 (no barcode) is in lib1 slot 8: it was moved there from lib1 slot 4"), "{reg}");
+    assert!(!reg.contains("no longer in") && !reg.contains("without a readable barcode"), "{reg}");
+    assert_eq!(at("NOLAB4"), "slot 8");
+    // A cartridge the inventory cannot name, in the I/E slot: named there, then moved in.
+    ok(d, &["tape", "move", "NOLAB6", "ie"]);
+    ok(d, &["tape", "unregister", "NOLAB6"]);
+    let reg = ok(d, &["tape", "register"]);
+    assert!(reg.contains("I/E 1: cartridge without a readable barcode") && reg.contains("--slot ie1 --name"), "{reg}");
+    assert!(fails(d, &["tape", "register", "--slot", "ie1", "--name", "BAD,NAME"]).contains("a cartridge name is"));
+    let named = ok(d, &["tape", "register", "--slot", "ie1", "--name", "NEW001L7", "--generation", "LTO-7"]);
+    assert!(named.contains("NEW001L7 registered in lib1 I/E 1"), "{named}");
+    ok(d, &["tape", "move", "NEW001L7", "6"]);
+    assert_eq!(at("NEW001L7"), "slot 6");
+    // Moved twice unrecorded, NOLAB4 is lost (the library only says where it came from last);
+    // naming it where it is records it there again.
+    other(&["tape", "move", "X4", "7"]);
+    other(&["tape", "move", "X4", "2"]);
+    let reg = ok(d, &["tape", "register"]);
+    assert!(reg.contains("NOLAB4 is no longer in lib1") && reg.contains("slot 2: cartridge without a readable barcode"), "{reg}");
+    assert_eq!(at("NOLAB4"), "-");
+    let again = ok(d, &["tape", "register", "--slot", "2", "--name", "NOLAB4"]);
+    assert!(again.contains("NOLAB4 recorded in lib1 slot 2 (the catalog had it not in a library)"), "{again}");
+    assert_eq!(at("NOLAB4"), "slot 2");
+}
+
+/// A blank cartridge recorded as M8 (named by hand with that generation) is formatted as M8
+/// before its label is written; one that cannot become M8 is not written at all.
+#[test]
+fn blank_cartridge_recorded_as_m8_becomes_one() {
+    let tmp = tempfile::tempdir().unwrap();
+    let d = tmp.path();
+    let spec = d.join("spec.toml");
+    std::fs::write(
+        &spec,
+        r#"
+        [[libraries]]
+        name = "lib1"
+        slots = 6
+        ie_slots = 1
+        drives = [{ generation = "LTO-8" }]
+        tapes = [
+          { cartridge = "LTO-7", capacity = 100000000, slot = 0 },
+          { cartridge = "LTO-8", capacity = 100000000, slot = 1 },
+        ]
+        "#,
+    )
+    .unwrap();
+    let st = Command::new(env!("CARGO_BIN_EXE_ltoarc")).args(["sim", "create"]).arg(d.join("world")).arg("--spec").arg(&spec).status().unwrap();
+    assert!(st.success());
+    ok(d, &["hw", "scan"]);
+    ok(d, &["tape", "register"]);
+    ok(d, &["tape", "register", "--slot", "1", "--name", "NEW001M8", "--generation", "LTO-7 M8"]);
+    ok(d, &["tape", "register", "--slot", "2", "--name", "BAD001M8", "--generation", "LTO-7 M8"]);
+    let src = d.join("src");
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::write(src.join("f"), noise(3, 100_000)).unwrap();
+    let s = src.to_str().unwrap();
+    let out = ok(d, &["backup", s, "--tape", "NEW001M8", "--keep-loaded"]);
+    assert!(out.contains("NEW001M8 is recorded as LTO-7 M8: formatting it as M8") && out.contains("NEW001M8 initialized: LTO-7 M8 volume"), "{out}");
+    assert!(ok(d, &["tape", "info", "NEW001M8"]).contains("5Dh LTO-7 M8"));
+    // An LTO-8 cartridge cannot become M8: the backup stops before writing anything to it.
+    let e = fails(d, &["backup", s, "--tape", "BAD001M8"]);
+    assert!(e.contains("BAD001M8 is recorded as LTO-7 M8, but it cannot be formatted as M8") && e.contains("nothing was written"), "{e}");
+    assert!(ok(d, &["tape", "info", "BAD001M8"]).contains("content      blank"));
+}
+
+/// A blank LTO-7 cartridge named by hand with the M8 media identifier, but no --generation,
+/// is formatted as M8 too: the planner counts it at 9 TB, so the writer must not make it a
+/// 6 TB LTO-7. Also when it got that name by a rename.
+#[test]
+fn blank_cartridge_named_m8_becomes_one() {
+    let tmp = tempfile::tempdir().unwrap();
+    let d = tmp.path();
+    let spec = d.join("spec.toml");
+    std::fs::write(
+        &spec,
+        r#"
+        [[libraries]]
+        name = "lib1"
+        slots = 6
+        ie_slots = 1
+        drives = [{ generation = "LTO-8" }]
+        tapes = [
+          { cartridge = "LTO-7", capacity = 100000000, slot = 0 },
+          { cartridge = "LTO-7", capacity = 100000000, slot = 1 },
+        ]
+        "#,
+    )
+    .unwrap();
+    let st = Command::new(env!("CARGO_BIN_EXE_ltoarc")).args(["sim", "create"]).arg(d.join("world")).arg("--spec").arg(&spec).status().unwrap();
+    assert!(st.success());
+    ok(d, &["hw", "scan"]);
+    ok(d, &["tape", "register"]);
+    let reg = ok(d, &["tape", "register", "--slot", "1", "--name", "AUTO01M8"]);
+    assert!(!reg.contains("learned the first time"), "{reg}");
+    ok(d, &["tape", "register", "--slot", "2", "--name", "DC2001"]);
+    let ren = ok(d, &["tape", "rename", "DC2001", "DC2002M8"]);
+    assert!(ren.contains("DC2002M8 recorded as LTO-7 M8"), "{ren}");
+    let src = d.join("src");
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::write(src.join("f"), noise(5, 100_000)).unwrap();
+    let s = src.to_str().unwrap();
+    for bc in ["AUTO01M8", "DC2002M8"] {
+        let out = ok(d, &["backup", s, "--tape", bc]);
+        assert!(out.contains(&format!("{bc} formatted as M8")) && out.contains(&format!("{bc} initialized: LTO-7 M8 volume")), "{out}");
+    }
+    let list = ok(d, &["tape", "list"]);
+    for bc in ["AUTO01M8", "DC2002M8"] {
+        assert!(list.lines().any(|l| l.contains(bc) && l.contains("LTO-7 M8")), "{list}");
+    }
+}
+
 fn noise(seed: u64, len: usize) -> Vec<u8> {
     let mut x = seed | 1;
     (0..len)
@@ -356,6 +544,8 @@ fn backup_spans_a_tape_set() {
     let out = ok(d, &["backup", src_s, "--tape", "DC8001L8..DC8004L8", "--buffer", "8MiB"]);
     assert!(out.contains("DC8001L8 is full; continuing on DC8002L8"), "{out}");
     assert!(out.contains("DC8002L8 is blank; labelling it"), "{out}");
+    // The source is read on while cartridges change (what the readers had queued at least).
+    assert!(out.contains("of the source ahead while changing cartridges"), "{out}");
     for bc in ["DC8001L8", "DC8002L8", "DC8003L8"] {
         assert!(out.contains(&format!("tape      {bc} blocks")), "{out}");
     }
@@ -373,7 +563,7 @@ fn backup_spans_a_tape_set() {
         assert!(std::fs::read(dest.join(format!("big{i}.bin"))).unwrap() == noise(i, 28 << 20), "big{i}.bin differs");
     }
     assert_eq!(std::fs::read(dest.join("small/7.txt")).unwrap(), noise(107, 9000));
-    ok(d, &["tape", "unload"]);
+    assert!(r.contains("put back  DC8003L8 in lib1 slot"), "{r}");
     assert!(ok(d, &["verify", "DC8002L8"]).contains("DC8002L8: OK"));
     assert!(ok(d, &["tape", "recover", "DC8002L8"]).contains("clean, nothing to recover"));
     // Cartridges labelled by init or on the way carry the bootstrap file after the label.
@@ -451,6 +641,99 @@ fn tape_set_mixes_generations_and_drives() {
     for i in 0..3u64 {
         assert!(std::fs::read(dest.join(format!("big{i}.bin"))).unwrap() == noise(i, 28 << 20), "big{i}.bin differs");
     }
+}
+
+/// Drives swapped between bays after `hw scan` are found by the serials the library reports.
+/// A cartridge takes the oldest drive that can write it (leaving newer ones free), one of
+/// unknown generation the newest.
+#[test]
+fn swapped_drives_are_found_by_serial() {
+    let tmp = tempfile::tempdir().unwrap();
+    let d = tmp.path();
+    let spec = d.join("spec.toml");
+    let cap = capacity(32);
+    std::fs::write(
+        &spec,
+        format!(
+            r#"
+        [[libraries]]
+        name = "lib1"
+        slots = 8
+        ie_slots = 1
+        drives = [{{ generation = "LTO-8" }}, {{ generation = "LTO-7" }}]
+        tapes = [
+          {{ barcode = "MF2670", cartridge = "LTO-8", capacity = {cap} }},
+          {{ barcode = "MH7973", cartridge = "LTO-8", capacity = {cap} }},
+          {{ barcode = "DC7001L7", cartridge = "LTO-7", capacity = {cap} }},
+        ]
+        "#
+        ),
+    )
+    .unwrap();
+    let st = Command::new(env!("CARGO_BIN_EXE_ltoarc")).args(["sim", "create"]).arg(d.join("world")).arg("--spec").arg(&spec).status().unwrap();
+    assert!(st.success());
+    ok(d, &["hw", "scan"]);
+    ok(d, &["tape", "register"]);
+    // 6-character barcodes: no generation until loaded, or until told (and told again).
+    let row = |bc: &str| ok(d, &["tape", "list"]).lines().find(|l| l.starts_with(bc)).unwrap().to_string();
+    assert!(row("MF2670").contains(" ? ") && row("MH7973").contains(" ? "));
+    ok(d, &["tape", "generation", "LTO-9", "MH7973"]);
+    assert!(row("MH7973").contains("LTO-9"));
+    let out = ok(d, &["tape", "generation", "LTO-8", "MH7973"]);
+    assert!(out.contains("MH7973 recorded as LTO-8 (was LTO-9)"), "{out}");
+    ltoarc_device::sim::SimWorld::open(&d.join("world")).unwrap().swap_bays("SIMLIB0001", 0, 1).unwrap();
+    // Unknown generation: the newest drive, though lto7-1 comes first by name.
+    let out = ok(d, &["tape", "load", "MF2670"]);
+    assert!(out.contains("drive lto8-1 is in lib1 drive bay 2 (the catalog had drive bay 1)"), "{out}");
+    assert!(out.contains("drive lto7-1 is in lib1 drive bay 1 (the catalog had drive bay 2)"), "{out}");
+    assert!(out.contains("MF2670 loaded in drive lto8-1"), "{out}");
+    let list = ok(d, &["tape", "list"]);
+    let l = list.lines().find(|l| l.starts_with("MF2670")).unwrap();
+    assert!(l.contains("LTO-8") && l.contains("drive lto8-1"), "{list}");
+    ok(d, &["tape", "unload", "--drive", "lto8-1"]);
+    // Its generation came from the drive now; one a barcode says cannot be changed either.
+    let out = fails(d, &["tape", "generation", "LTO-7", "MF2670"]);
+    assert!(out.contains("a drive reported MF2670 as LTO-8"), "{out}");
+    let out = fails(d, &["tape", "generation", "LTO-8", "DC7001L7"]);
+    assert!(out.contains("the barcode of DC7001L7 says LTO-7"), "{out}");
+    // Both drives can write L7: the older one, though lto8-1 now comes first by name.
+    ok(d, &["hw", "rename", "drive", "lto7-1", "z7"]);
+    let out = ok(d, &["tape", "load", "DC7001L7"]);
+    assert!(out.contains("DC7001L7 loaded in drive z7"), "{out}");
+}
+
+/// A drive this host cannot reach is known only by the serial its library reports; reported
+/// under another one, it is still the same drive (one row, its name kept).
+#[test]
+fn unattached_drive_reported_with_another_serial() {
+    let tmp = tempfile::tempdir().unwrap();
+    let d = tmp.path();
+    let st = Command::new(env!("CARGO_BIN_EXE_ltoarc"))
+        .args(["sim", "create"])
+        .arg(d.join("world"))
+        .args(["--drive", "LTO-8", "--drive", "LTO-6:unattached"])
+        .args(["--tapes", "DC8001L8", "--capacity", &capacity(16)])
+        .status()
+        .unwrap();
+    assert!(st.success());
+    let list = ok(d, &["hw", "scan"]);
+    let serial = list.lines().find(|l| l.starts_with("lto6-1")).unwrap().split_whitespace().nth(4).unwrap().to_string();
+    {
+        // (Open, it holds the world's lock: closed before ltoarc runs again.)
+        let world = ltoarc_device::sim::SimWorld::open(&d.join("world")).unwrap();
+        world.swap_bays("SIMLIB0001", 0, 1).unwrap();
+        world.reserial_drive(&serial, "91WT126268").unwrap();
+    }
+    ok(d, &["tape", "register"]);
+    let out = ok(d, &["hw", "scan"]);
+    assert!(out.contains(&format!("drive lto6-1 is reported with serial 91WT126268 now (was {serial}); taken to be the same drive")), "{out}");
+    let drives: Vec<&str> = out.lines().filter(|l| l.starts_with("lto")).collect();
+    assert_eq!(drives.len(), 2, "{out}");
+    assert!(drives.iter().any(|l| l.starts_with("lto6-1") && l.contains("91WT126268") && l.contains(" 1 ")), "{out}");
+    assert!(drives.iter().any(|l| l.starts_with("lto8-1") && l.contains(" 2 ")), "{out}");
+    // Nothing more to merge the next time.
+    let out = ok(d, &["hw", "scan"]);
+    assert!(!out.contains("note:"), "{out}");
 }
 
 #[test]
@@ -637,9 +920,9 @@ fn tee_copies_count_their_own_parts() {
         assert!(std::fs::read(dest.join(format!("big{i}.bin"))).unwrap() == noise(i, 18 << 20), "big{i}.bin differs");
     }
 
-    // A scan of copy 2's second cartridge into an empty catalog reads part 2 from its SESSION_BEGIN.
-    ok(d, &["tape", "unload", "--drive", "lto6-1"]);
-    ok(d, &["tape", "unload", "--drive", "lto8-1"]);
+    // A scan of copy 2's second cartridge into an empty catalog reads part 2 from its SESSION_BEGIN
+    // (the backup and the restore put their cartridges back: both drives are empty).
+    assert!(out.contains("put back  DC8002L8 in") && out.contains("put back  DC6002L6 in"), "{out}");
     let fresh = d.join("fresh");
     std::fs::create_dir_all(&fresh).unwrap();
     std::os::unix::fs::symlink(d.join("world"), fresh.join("world")).unwrap();
@@ -849,7 +1132,6 @@ fn online_mount_reads_from_tape() {
     }
     let s = src.to_str().unwrap();
     ok(d, &["backup", s, "--tape", "DC8001L8"]);
-    ok(d, &["tape", "unload"]);
     let mnt = d.join("mnt");
     std::fs::create_dir(&mnt).unwrap();
     let log = d.join("mount.log");
@@ -1291,6 +1573,28 @@ fn web_interface_runs_a_restore() {
     assert!(body.contains("\"lto8-1\"") && body.contains("DC8001L8"), "{body}");
     let (code, page) = http(&addr, "GET", "/", None, None);
     assert!(code == 200 && page.contains("app.js"));
+    // Browsing shows when each entry was backed up, by which session, and on which cartridge;
+    // a folder's summary lists its sessions and cartridges.
+    let enc = |p: &std::path::Path| p.display().to_string().replace('/', "%2F");
+    let (code, body) = http(&addr, "GET", &format!("/api/ls?path={}", enc(&src)), t, None);
+    assert_eq!(code, 200, "{body}");
+    let ls: serde_json::Value = serde_json::from_str(&body).unwrap();
+    let f = &ls["entries"][0];
+    assert!(f["name"] == "f.bin" && f["backed_up"].as_i64().is_some() && f["session_short"].as_str().is_some() && f["tapes"][0] == "DC8001L8", "{ls}");
+    let (_, body) = http(&addr, "GET", &format!("/api/ls?path={}", enc(d)), t, None);
+    let ls: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert!(ls["entries"].as_array().unwrap().iter().any(|e| e["name"] == "src"), "{ls}");
+    // A folder's last backup comes separately (it reads everything under it).
+    let (code, body) = http(&addr, "GET", &format!("/api/folders?path={}", enc(d)), t, None);
+    assert_eq!(code, 200, "{body}");
+    let folders: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert!(folders["src"]["backed_up"].as_i64().is_some() && folders["src"]["session_short"].as_str().is_some(), "{folders}");
+    let (code, body) = http(&addr, "GET", &format!("/api/tree?path={}", enc(&src)), t, None);
+    assert_eq!(code, 200, "{body}");
+    let tree: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert!(tree["files"] == 1 && tree["sessions"].as_array().unwrap().len() == 1 && tree["tapes"][0]["barcode"] == "DC8001L8" && tree["last_backup"].as_i64().is_some(), "{tree}");
+    let (_, body) = http(&addr, "GET", &format!("/api/stat?path={}", enc(&src.join("f.bin"))), t, None);
+    assert!(body.contains("\"backed_up\"") && body.contains("\"session_short\""), "{body}");
     // A change needs the header a page on another site cannot send.
     let mut s = std::net::TcpStream::connect(&addr).unwrap();
     std::io::Write::write_all(&mut s, format!("POST /api/task HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {}\r\nConnection: close\r\nContent-Length: 2\r\n\r\n{{}}", token.trim()).as_bytes()).unwrap();
@@ -1335,12 +1639,39 @@ fn web_interface_runs_a_restore() {
     assert_eq!(log["run"]["status"], "ok", "{log}");
     assert!(log["text"].as_str().unwrap().contains("DC8002L8") && log["text"].as_str().unwrap().contains("to write"), "{log}");
     assert_eq!(http(&addr, "POST", "/api/task", t, Some(r#"{"kind":"copy","sessions":[],"to":"DC8002L8"}"#)).0, 400);
+    assert!(log["request"].is_null(), "only backups keep their request: {log}");
+    // A backup planned: it scans, and keeps what it was started with so the page can offer it
+    // for real.
+    let req = format!(r#"{{"kind":"backup","sources":["{}"],"tape":"DC8002L8","level":"full","dry_run":true}}"#, src.display());
+    let (code, body) = http(&addr, "POST", "/api/task", t, Some(&req));
+    assert_eq!(code, 200, "{body}");
+    let id = serde_json::from_str::<serde_json::Value>(&body).unwrap()["run"].as_i64().unwrap();
+    for _ in 0..100 {
+        let (_, b) = http(&addr, "GET", &format!("/api/log?run={id}"), t, None);
+        log = serde_json::from_str(&b).unwrap();
+        if log["running"] == false && log["run"]["status"] != "running" {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+    assert_eq!(log["run"]["status"], "ok", "{log}");
+    assert!(log["text"].as_str().unwrap().contains("scanning sources"), "{log}");
+    let rq = &log["request"];
+    assert_eq!((rq["kind"].as_str(), rq["dry_run"].as_bool(), rq["scan"].as_bool()), (Some("backup"), Some(true), Some(true)), "{log}");
+    assert_eq!(rq["sources"][0].as_str(), Some(&*src.to_string_lossy()), "{log}");
+    assert_eq!((rq["tape"].as_str(), rq["level"].as_str(), rq["tape2"].is_null()), (Some("DC8002L8"), Some("full"), true), "{log}");
     // The library as it looks (the I/E slot at the bottom front of the left magazine), and a
     // cartridge moved in it.
     let (_, lib) = http(&addr, "GET", "/api/library", t, None);
     let lib: serde_json::Value = serde_json::from_str(&lib).unwrap();
     assert_eq!(lib["libraries"][0]["layout"]["left"][0][2][0], serde_json::json!({ "kind": "ie", "n": 1 }), "{lib}");
     assert_eq!(http(&addr, "POST", "/api/task", t, Some(r#"{"kind":"move","moves":[{"barcode":"DC8002L8","place":"drive"}]}"#)).0, 400);
+    // Renaming is for cartridges named by hand only.
+    assert_eq!(http(&addr, "POST", "/api/task", t, Some(r#"{"kind":"rename","barcode":"DC8001L8","name":"X1"}"#)).0, 400);
+    // Naming a cartridge without barcode: the name and the place are checked first.
+    assert_eq!(http(&addr, "POST", "/api/task", t, Some(r#"{"kind":"name","library":"lib1","place":"3","name":"A B"}"#)).0, 400);
+    assert_eq!(http(&addr, "POST", "/api/task", t, Some(r#"{"kind":"name","library":"lib1","place":"ie","name":"AB0001L7"}"#)).0, 400);
+    assert!(lib["libraries"][0]["elements"].as_array().unwrap().iter().all(|e| e["unnamed"].is_null()), "{lib}");
     let (code, body) = http(&addr, "POST", "/api/task", t, Some(r#"{"kind":"move","moves":[{"barcode":"DC8002L8","place":"7"}]}"#));
     assert_eq!(code, 200, "{body}");
     assert!(body.contains("move DC8002L8 to slot 7"), "{body}");

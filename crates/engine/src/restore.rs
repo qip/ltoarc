@@ -78,6 +78,9 @@ pub struct Plan {
     pub items: Vec<Item>,
     /// Pieces per cartridge barcode, in tape order.
     pub volumes: BTreeMap<String, Vec<Piece>>,
+    /// The volume UUID of each of those cartridges, when the catalog has it (the label on tape
+    /// may carry an older name).
+    pub uuids: HashMap<String, String>,
     pub bytes: u64,
     /// Wrapped data keys of the encrypted sessions involved, by session id.
     pub encryption: HashMap<i64, String>,
@@ -233,8 +236,11 @@ pub fn plan(cat: &Catalog, selections: &[PathBuf], opts: &Options) -> Result<Pla
             plan.volumes.entry(barcode).or_default().push(p);
         }
     }
-    for pieces in plan.volumes.values_mut() {
+    for (barcode, pieces) in plan.volumes.iter_mut() {
         pieces.sort_by_key(|p| (p.placement.partition, p.placement.block, p.placement.offset));
+        if let Some(u) = cat.volume_by_id(pieces[0].placement.volume_id)?.and_then(|v| v.uuid) {
+            plan.uuids.insert(barcode.clone(), u);
+        }
     }
     let needed: HashSet<i64> = plan.volumes.values().flatten().map(|p| p.session_id).collect();
     for s in cat.sessions()? {
@@ -365,7 +371,8 @@ impl Restorer {
         let mut errors = Vec::new();
         let buffer = self.opts.read_buffer.unwrap_or_else(default_read_buffer);
         let pace = self.pace;
-        let r = read_volume(drive, barcode, &pieces, buffer, pace, &deks, &mut errors, &mut |p, off, data| self.write_piece(p, off, data));
+        let uuid = self.plan.uuids.get(barcode).cloned();
+        let r = read_volume(drive, barcode, uuid.as_deref(), &pieces, buffer, pace, &deks, &mut errors, &mut |p, off, data| self.write_piece(p, off, data));
         self.deks = deks;
         for (item, what) in errors {
             let dest = self.plan.items[item].dest.display().to_string();
@@ -579,6 +586,7 @@ pub type PieceSink<'a> = dyn FnMut(&Piece, u64, &[u8]) -> Result<()> + 'a;
 pub fn read_volume(
     drive: &mut dyn TapeDrive,
     barcode: &str,
+    uuid: Option<&str>,
     pieces: &[Piece],
     read_buffer: u64,
     pace: Option<crate::ringbuf::Pace>,
@@ -587,8 +595,13 @@ pub fn read_volume(
     sink: &mut PieceSink,
 ) -> Result<crate::readahead::ReadStats> {
     let label = read_label(drive)?;
-    if label.barcode != barcode {
-        bail!("loaded cartridge is labelled {}, expected {barcode}", label.barcode);
+    // The volume UUID says which cartridge it is; the name on the label may be an old one.
+    match uuid {
+        Some(u) if label.volume_uuid.to_string() != u => {
+            bail!("loaded cartridge holds volume {} ({}), but the catalog expects {u} for {barcode}", label.volume_uuid, label.barcode)
+        }
+        None if label.barcode != barcode => bail!("loaded cartridge is labelled {}, expected {barcode}", label.barcode),
+        _ => {}
     }
     let gap_blocks = (READ_THROUGH_BYTES / label.block_size as u64).max(1);
     let payload = (label.block_size as u64).saturating_sub(ltoarc_format::HEADER_LEN as u64).max(1);

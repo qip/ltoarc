@@ -1,11 +1,14 @@
 //! Planning a session from the stored benchmarks: what the source can deliver, and how the
-//! drive will be paced.
+//! drive will be fed.
 //!
-//! The writer always feeds the drive at a steady rate: the source's, up to the drive's rated
-//! speed. A source slower than the drive gets speed matching (the tape slows down instead
-//! of stopping); a faster one still gets a steady feed, because on a real LTO-8 writing as
-//! fast as the host could made the drive pause about four times as often as a steady feed
-//! at up to the rated speed. `--pace off` writes bursts as fast as possible instead.
+//! By default the drive writes in bursts at full speed: as long as the buffer (memory, and a
+//! disk spool if one is set) holds data, and again once it is nearly full after running dry.
+//! On a real LTO-8 with LTO-7 media, full speed spent about 0.05 s accelerating, decelerating
+//! or backhitching per GB written; every paced rate below its top spent 0.4-2.8 s per GB (the
+//! drive always picked a speed a little above the feed and ran dry now and then), and each
+//! stop of a burst cost about 4.5 s. A buffer of 8 GiB or more makes bursts the gentler, more
+//! so with a spool. `--pace paced` feeds the drive at the source's rate instead (speed
+//! matching).
 
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
@@ -112,9 +115,21 @@ pub fn source_rate(bench: &SourceBench, plan: Option<&Plan>) -> f64 {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PaceMode {
-    Auto,
-    On,
-    Off,
+    /// Full speed while the buffer holds data, stopping when it runs dry (the default).
+    Bursts,
+    /// Fed at the source's rate, within the drive's speed-matching range.
+    Paced,
+}
+
+impl PaceMode {
+    /// "bursts" (or "auto", "off"), "paced" (or "on", "steady").
+    pub fn parse(s: &str) -> Option<PaceMode> {
+        match s {
+            "bursts" | "auto" | "off" => Some(PaceMode::Bursts),
+            "paced" | "on" | "steady" => Some(PaceMode::Paced),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -178,10 +193,11 @@ pub fn decide(mode: PaceMode, drive: DriveRates, source_rate: Option<f64>) -> De
     let mut d = decide_range(mode, drive, source_rate);
     if let (Some(_), Some((lo, hi))) = (d.pace, drive.gap) {
         d.reason += &format!(
-            "; never between {:.0} and {:.0} MB/s, where the drive cannot match speed (a source in there is written at {:.0} MB/s and waits a little)",
+            "; never between {:.0} and {:.0} MB/s, where the drive cannot match speed (a source in there is written at {:.0} MB/s and waits a little); its top range at full speed ({:.0})",
             lo / 1e6,
             hi / 1e6,
-            lo / 1e6
+            lo / 1e6,
+            drive.rated / 1e6
         );
     }
     d
@@ -191,9 +207,26 @@ fn decide_range(mode: PaceMode, drive: DriveRates, source_rate: Option<f64>) -> 
     let mb = |b: f64| b / 1e6;
     let est = drive.estimate();
     match (mode, source_rate) {
-        (PaceMode::Off, _) => Decision { pace: None, source_rate, reason: "bursts as fast as possible (--pace off)".into() },
-        (PaceMode::On, _) => Decision { pace: Some(drive.pace()), source_rate, reason: "pacing on (--pace on)".into() },
-        (PaceMode::Auto, None) => Decision {
+        (PaceMode::Bursts, Some(r)) if r >= est => Decision {
+            pace: None,
+            source_rate,
+            reason: format!("full speed: the source delivers about {:.0} MB/s, the drive about {:.0} MB/s; the buffer covers the source's dips", mb(r), mb(est)),
+        },
+        (PaceMode::Bursts, Some(r)) => Decision {
+            pace: None,
+            source_rate,
+            reason: format!(
+                "bursts at full speed: the source delivers about {:.0} MB/s, the drive about {:.0} MB/s; the drive stops when the buffer runs dry and starts again once it is nearly full (--pace paced matches the source's speed instead)",
+                mb(r),
+                mb(est)
+            ),
+        },
+        (PaceMode::Bursts, None) => Decision {
+            pace: None,
+            source_rate,
+            reason: "bursts at full speed while the buffer holds data, starting again once it is nearly full after running dry (no source benchmark: `ltoarc bench SOURCE` tells whether the source keeps up)".into(),
+        },
+        (PaceMode::Paced, None) => Decision {
             pace: Some(drive.pace()),
             source_rate,
             reason: format!(
@@ -201,7 +234,7 @@ fn decide_range(mode: PaceMode, drive: DriveRates, source_rate: Option<f64>) -> 
                 mb(drive.rated)
             ),
         },
-        (PaceMode::Auto, Some(r)) if r >= est => Decision {
+        (PaceMode::Paced, Some(r)) if r >= est => Decision {
             pace: Some(drive.pace()),
             source_rate,
             reason: format!(
@@ -211,7 +244,7 @@ fn decide_range(mode: PaceMode, drive: DriveRates, source_rate: Option<f64>) -> 
                 mb(drive.rated)
             ),
         },
-        (PaceMode::Auto, Some(r)) => Decision {
+        (PaceMode::Paced, Some(r)) => Decision {
             pace: Some(drive.pace()),
             source_rate,
             reason: if r >= drive.slowest {
@@ -270,14 +303,24 @@ mod tests {
     #[test]
     fn decisions() {
         let drive = DriveRates::from_spec(100.0, 300.0);
-        // Always a steady feed, up to the rated rate, whatever the source.
-        for r in [Some(600e6), Some(280e6), Some(250e6), Some(150e6), None] {
-            assert_eq!(decide(PaceMode::Auto, drive, r).pace.unwrap(), Pace { floor: 100e6, max: 300e6, gap: None });
+        // Bursts by default, whatever the source; paced on request, up to the rated rate.
+        for r in [Some(600e6), Some(280e6), Some(150e6), None] {
+            assert_eq!(decide(PaceMode::Bursts, drive, r).pace, None);
+            assert_eq!(decide(PaceMode::Paced, drive, r).pace.unwrap(), Pace { floor: 100e6, max: 300e6, gap: None });
         }
-        assert!(decide(PaceMode::Auto, drive, Some(600e6)).reason.contains("steady feed"));
-        assert!(decide(PaceMode::Auto, drive, Some(150e6)).reason.contains("speed matching"));
-        assert!(decide(PaceMode::On, drive, Some(600e6)).pace.is_some());
-        assert!(decide(PaceMode::Off, drive, Some(50e6)).pace.is_none());
+        assert!(decide(PaceMode::Bursts, drive, Some(600e6)).reason.contains("full speed"));
+        assert!(decide(PaceMode::Bursts, drive, Some(150e6)).reason.contains("bursts"));
+        assert!(decide(PaceMode::Paced, drive, Some(600e6)).reason.contains("steady feed"));
+        assert!(decide(PaceMode::Paced, drive, Some(150e6)).reason.contains("speed matching"));
+        assert_eq!(["auto", "off", "bursts", "on", "paced", "steady"].map(|m| PaceMode::parse(m).unwrap()), [
+            PaceMode::Bursts,
+            PaceMode::Bursts,
+            PaceMode::Bursts,
+            PaceMode::Paced,
+            PaceMode::Paced,
+            PaceMode::Paced
+        ]);
+        assert!(PaceMode::parse("fast").is_none());
     }
 
     #[test]
@@ -291,9 +334,12 @@ mod tests {
         let d = DriveRates::from_ranges(&two);
         assert_eq!((d.slowest, d.rated, d.gap), (66e6, 300e6, Some((155e6, 280e6))));
         assert!(parse_ranges("66-155, 150-300").is_none() && parse_ranges("1-2,3-4,5-6").is_none());
-        // In the gap: down to its lower edge.
+        // In the gap: down to its lower edge. Its top range is paced at its top speed only (at
+        // 290 MB/s an LTO-8 with LTO-7 media stopped twice as often as at 300); a step down from
+        // there goes below the gap.
         let p = d.pace();
-        assert_eq!((p.snap(140e6), p.snap(165e6), p.snap(250e6), p.snap(290e6), p.snap(40e6)), (140e6, 155e6, 155e6, 290e6, 66e6));
+        assert_eq!((p.snap(140e6), p.snap(165e6), p.snap(250e6), p.snap(290e6), p.snap(40e6)), (140e6, 155e6, 155e6, 300e6, 66e6));
+        assert_eq!((p.snap(280e6), p.snap(400e6), p.snap_down(290e6), p.snap_down(300e6), p.snap_down(140e6)), (300e6, 300e6, 155e6, 300e6, 140e6));
         assert_eq!(DriveRates::default_for("LTO-5").estimate(), 126e6);
     }
 

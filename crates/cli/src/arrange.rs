@@ -125,7 +125,7 @@ fn arrange(ctx: &Ctx, lib: &LibraryRow, list: &[(VolumeRow, Place)], swap: bool,
     // Hold the robot from reading the inventory to the last move.
     let _arm = ctx.leases.changer(lib)?;
     let mut changer = ctx.open_changer(lib)?;
-    let inv = changer.inventory()?;
+    let inv = ctx.inventory(&lib, &mut *changer)?;
     let name = |a: u16| lib.element_name(a as i64);
     let full: BTreeSet<u16> = inv.elements.iter().filter(|e| shelf(e) && e.full).map(|e| e.address).collect();
     // The cartridges to move (name, catalog entry) by the element they are in.
@@ -192,6 +192,7 @@ fn arrange(ctx: &Ctx, lib: &LibraryRow, list: &[(VolumeRow, Place)], swap: bool,
         if dry_run {
             println!("would move {bc} from {} {} to {}", lib.name, name(from), name(to));
         } else {
+            let _hold = crate::hold::Hold::new();
             changer.move_medium(from, to)?;
             if let Some(v) = &v {
                 let mut v = ctx.volume(&v.barcode)?;
@@ -199,6 +200,9 @@ fn arrange(ctx: &Ctx, lib: &LibraryRow, list: &[(VolumeRow, Place)], swap: bool,
                 v.element = Some(to as i64);
                 ctx.cat.update_volume(&v)?;
                 ctx.cat.log_event("tape", &v.barcode, &format!("moved from {} to {}", name(from), name(to)))?;
+            } else {
+                // A cartridge without a name, moved out of the way: it waits to be named there.
+                ctx.cat.unnamed_moved(lib.id, from as i64, to as i64)?;
             }
             println!("{bc} moved from {} {} to {}", lib.name, name(from), name(to));
         }

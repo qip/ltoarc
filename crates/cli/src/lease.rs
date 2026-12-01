@@ -274,6 +274,11 @@ impl Leases {
         serde_json::from_slice(&std::fs::read(p).ok()?).ok()
     }
 
+    /// Whether this process holds drive `d`'s lease.
+    pub fn holds(&self, d: &DriveRow) -> bool {
+        self.held.borrow().contains_key(&self.path(d))
+    }
+
     /// Give drive `d` back.
     pub fn release(&self, d: &DriveRow) {
         if let Some(f) = self.held.borrow_mut().remove(&self.path(d)) {

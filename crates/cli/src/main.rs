@@ -6,6 +6,7 @@ mod cron;
 mod ctx;
 mod fit;
 mod daemon;
+mod hold;
 mod hw;
 mod jobs;
 mod lease;
@@ -203,6 +204,9 @@ enum Cmd {
         /// Read at full speed in bursts, instead of slowing the drive to the checks' pace.
         #[arg(long)]
         no_pace: bool,
+        /// Leave the cartridge in the drive when done (default: it goes back to its slot).
+        #[arg(long)]
+        keep_loaded: bool,
     },
 }
 
@@ -319,23 +323,38 @@ fn run(cli: Cli) -> anyhow::Result<()> {
     ctx.leases.set_purpose(priority, &what);
     ctx.wait_tapes = cli.wait_tapes.as_deref().map(archive::parse_duration).transpose()?;
     let ctx = ctx;
+    // A stop waits while a cartridge is on its way (the scheduler has its own handling).
+    if !matches!(cli.cmd, Cmd::Daemon(_)) {
+        hold::install();
+    }
     match cli.cmd {
         Cmd::Hw(cmd) => hw::run(&ctx, cmd),
         Cmd::Tape(cmd) => tape::run(&ctx, cmd),
         Cmd::Stats(cmd) => stats::run(&ctx, cmd),
         Cmd::Sim(_) | Cmd::Key(_) => unreachable!(),
-        Cmd::Backup(a) => archive::backup(&ctx, *a),
+        Cmd::Backup(a) => {
+            let keep = a.keep_loaded;
+            put_back_unless(&ctx, keep, archive::backup(&ctx, *a))
+        }
         Cmd::Sessions { tape } => archive::sessions(&ctx, tape.as_deref()),
         Cmd::Cat { path, copy, view } => archive::cat(&ctx, &path, view.view(&ctx)?, copy),
         Cmd::Ls { path, long, view } => archive::ls(&ctx, path, long, view.view(&ctx)?),
         Cmd::Find { pattern, under, view } => archive::find(&ctx, &pattern, under, view.view(&ctx)?),
-        Cmd::Restore(a) => archive::restore(&ctx, a),
-        Cmd::Copy(a) => archive::copy(&ctx, a),
+        Cmd::Restore(a) => {
+            let keep = a.keep_loaded;
+            put_back_unless(&ctx, keep, archive::restore(&ctx, a))
+        }
+        Cmd::Copy(a) => {
+            let keep = a.keep_loaded;
+            put_back_unless(&ctx, keep, archive::copy(&ctx, a))
+        }
         Cmd::Expire(a) => archive::expire(&ctx, a),
         Cmd::Job(cmd) => jobs::run_cmd(&ctx, jobs_path.as_deref(), cmd),
         Cmd::Daemon(cmd) => daemon::run_cmd(&ctx, jobs_path.as_deref(), cmd),
         Cmd::Prune(a) => archive::prune(&ctx, a),
-        Cmd::Verify { barcode, drive, no_pace } => archive::verify(&ctx, &barcode, drive.as_deref(), no_pace),
+        Cmd::Verify { barcode, drive, no_pace, keep_loaded } => {
+            put_back_unless(&ctx, keep_loaded, archive::verify(&ctx, &barcode, drive.as_deref(), no_pace))
+        }
         Cmd::Calibrate { tape, drive, size, seconds, source, via_st, sweep, sweep_step, sweep_low, yes } => archive::calibrate(
             &ctx,
             &archive::CalibrateArgs { tape, drive, size, seconds, source, via_st, sweep, sweep_step, sweep_low, yes },
@@ -359,6 +378,15 @@ fn run(cli: Cli) -> anyhow::Result<()> {
             Ok(())
         }
     }
+}
+
+/// When a command that loads cartridges has done its work, put them back in their slots
+/// (unless asked to keep them loaded). After a failure they stay, for a look or `tape recover`.
+fn put_back_unless(ctx: &ctx::Ctx, keep_loaded: bool, done: anyhow::Result<()>) -> anyhow::Result<()> {
+    if done.is_ok() && !keep_loaded {
+        tape::put_back_all(ctx);
+    }
+    done
 }
 
 /// `mount -t ltoarc CATALOG DIR -o opt,...` runs `mount.ltoarc CATALOG DIR -o opt,...`.

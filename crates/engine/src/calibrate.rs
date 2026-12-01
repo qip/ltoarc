@@ -12,7 +12,7 @@ use anyhow::{bail, Context, Result};
 use ltoarc_catalog::VolumeRow;
 use ltoarc_device::{Position, ReadStatus, TapeDrive};
 
-use crate::backup::{check_label, perf_counters};
+use crate::backup::{check_label, perf_counters, Motion};
 use crate::tapeio::read_label;
 
 #[derive(Debug, Default)]
@@ -25,22 +25,42 @@ pub struct Report {
     /// before the final flush.
     pub steady_write_mbps: f64,
     pub read_mbps: f64,
-    pub write_cycles: Option<u64>,
-    pub write_pauses: Option<u64>,
+    /// What the drive reported about its tape motion while writing at full speed.
+    pub motion: Option<Motion>,
+    /// Bursts as a backup writes them, each followed by a wait in which the drive runs dry and
+    /// stops: (stops, bytes written, the drive's motion).
+    pub stops: Option<(u32, u64, Motion)>,
     pub source_mbps: Option<f64>,
     /// Per-WRITE latency in milliseconds: (min, median, 90th percentile, max).
     pub write_latency_ms: (f64, f64, f64, f64),
     /// Written through the kernel st driver instead of SCSI generic.
     pub via_st: bool,
-    /// Speed-matching sweep, fastest first: (paced MB/s, tape starts, write pauses the drive
-    /// counted) per step.
-    pub sweep: Vec<(f64, u64, u64)>,
-    /// Slowest rate of the sweep at which the drive did not pause.
+    /// Speed-matching sweep, fastest first: what the drive reported at each paced rate.
+    pub sweep: Vec<SweepStep>,
+    /// Slowest rate of the sweep at which the drive streamed.
     pub floor_mbps: Option<f64>,
-    /// Rates the drive streamed at without pausing, as ranges in MB/s (slowest first): two
-    /// with a gap between are what `[rates]` takes for a drive that cannot match the speeds
-    /// in between.
+    /// Rates the drive streamed at, as ranges in MB/s (slowest first): two with a gap between
+    /// are what `[rates]` takes for a drive that cannot match the speeds in between.
     pub ranges: Vec<(f64, f64)>,
+}
+
+/// One rate of a speed-matching sweep.
+#[derive(Debug, Clone, Copy)]
+pub struct SweepStep {
+    pub mbps: f64,
+    pub motion: Motion,
+}
+
+impl SweepStep {
+    /// Whether the drive streamed: it spent little time accelerating, decelerating or
+    /// backhitching (IBM Tape Thrashing). A drive that does not report that is judged by how
+    /// often it held the host off: paced slower than the tape, that happens when it stops.
+    pub fn streams(&self) -> bool {
+        match self.motion.thrash_share() {
+            Some(t) => t <= SWEEP_THRASH_OK,
+            None => self.motion.holdoffs <= SWEEP_PAUSES_OK,
+        }
+    }
 }
 
 /// Write `bytes` of test data at `rate` bytes/s (by sleeping between blocks), as the backup
@@ -64,7 +84,14 @@ fn write_paced(drive: &mut dyn TapeDrive, blocks: &[Vec<u8>], bytes: u64, rate: 
     Ok(())
 }
 
-/// Pauses a sweep step may show and still count as streaming (one is often the start).
+/// Bursts in the stop test, and what each writes.
+const STOP_TEST_BURSTS: u32 = 3;
+const STOP_TEST_BYTES: u64 = 2 << 30;
+
+/// Share of a sweep step the drive may spend accelerating, decelerating or backhitching and
+/// still count as streaming (each step starts from a standstill).
+pub const SWEEP_THRASH_OK: f64 = 0.05;
+/// Without that figure: host holdoffs a sweep step may show (one is often the start).
 pub const SWEEP_PAUSES_OK: u64 = 1;
 
 /// Rates (MB/s) a sweep tries, fastest first: down from `max` (rounded down to a multiple of
@@ -220,6 +247,22 @@ pub fn drive(
     let steady_secs: f64 = lat.iter().skip(skip).sum::<f64>() / 1e3;
     let steady_write_mbps = ((lat.len() - skip) * bs) as f64 / steady_secs.max(1e-3) / 1e6;
     let perf1 = perf_counters(drive);
+    // Stops as bursts make them: a buffer's worth at full speed, then a wait long enough for
+    // the drive to write out its own buffer and stop, again and again.
+    let mut stops = None;
+    if let Some(p0) = perf1.filter(|p| p.thrashing.is_some()) {
+        drive.locate_eod(0)?;
+        let mut sent = 0u64;
+        for _ in 0..STOP_TEST_BURSTS {
+            write_paced(drive, &blocks, STOP_TEST_BYTES, f64::MAX)?;
+            sent += STOP_TEST_BYTES;
+            std::thread::sleep(Duration::from_secs(10));
+        }
+        drive.write_filemarks(1)?;
+        if let Some(p1) = perf_counters(drive) {
+            stops = Some((STOP_TEST_BURSTS, sent, Motion::between(&p0, &p1)));
+        }
+    }
     // Speed-matching sweep, appended after the full-speed data (removed with it): each rate
     // from a standstill to a standstill, as a burst of a backup runs, with the drive's
     // counters read only while it stands (reading them while it writes fast disturbs it).
@@ -229,14 +272,14 @@ pub fn drive(
         let low = sw.low.unwrap_or((steady_write_mbps / 6.0).max(40.0));
         for rate in sweep_rates(steady_write_mbps, sw.step, low) {
             drive.write_filemarks(1)?; // the drive writes out its buffer and stops
-            let before = perf_counters(drive).unwrap_or((0, 0));
+            let before = perf_counters(drive).unwrap_or_default();
             write_paced(drive, &blocks, (rate * 1e6 * sw.secs) as u64, rate * 1e6)?;
             drive.write_filemarks(1)?;
             let after = perf_counters(drive).unwrap_or(before);
-            steps.push((rate, after.0.saturating_sub(before.0), after.1.saturating_sub(before.1)));
+            steps.push(SweepStep { mbps: rate, motion: Motion::between(&before, &after) });
         }
     }
-    let ok: Vec<(f64, bool)> = steps.iter().map(|(r, _, p)| (*r, *p <= SWEEP_PAUSES_OK)).collect();
+    let ok: Vec<(f64, bool)> = steps.iter().map(|s| (s.mbps, s.streams())).collect();
     let ranges = streaming_ranges(&ok);
     let floor_mbps = ranges.first().map(|r| r.0);
     drive.locate(Position { partition: 0, object: start })?;
@@ -257,9 +300,9 @@ pub fn drive(
     if eod != start {
         bail!("cleanup left end of data at block {eod}, expected {start}");
     }
-    let (write_cycles, write_pauses) = match (perf0, perf1) {
-        (Some(a), Some(b)) => (Some(b.0.saturating_sub(a.0)), Some(b.1.saturating_sub(a.1))),
-        _ => (None, None),
+    let motion = match (perf0, perf1) {
+        (Some(a), Some(b)) => Some(Motion::between(&a, &b)),
+        _ => None,
     };
     Ok(Report {
         block_size: label.block_size,
@@ -267,8 +310,8 @@ pub fn drive(
         write_mbps: written as f64 / write_secs.max(1e-3) / 1e6,
         steady_write_mbps,
         read_mbps: read as f64 / read_secs.max(1e-3) / 1e6,
-        write_cycles,
-        write_pauses,
+        motion,
+        stops,
         source_mbps: None,
         write_latency_ms: percentiles(lat),
         via_st: via_st.is_some(),

@@ -295,6 +295,20 @@ fn preferred_page(sg: &SgDevice) -> Result<(u8, mode::ModePage)> {
     Ok((m.device_specific, page))
 }
 
+/// Run a changer command again when it reports UNIT ATTENTION. A library reports that once to
+/// each initiator after its I/E station or door was opened (28/01: the inventory may have
+/// changed), a reset or a mode change, and does not carry out the command; trying again is
+/// what that asks for.
+fn again_after_attention<T>(mut f: impl FnMut() -> ltoarc_scsi::Result<T>) -> ltoarc_scsi::Result<T> {
+    let mut tries = 0;
+    loop {
+        match f() {
+            Err(e) if tries < 4 && e.sense().is_some_and(|s| s.is_unit_attention()) => tries += 1,
+            r => return r,
+        }
+    }
+}
+
 pub struct RealChanger {
     info: ChangerInfo,
     sg: SgDevice,
@@ -309,7 +323,7 @@ impl RealChanger {
             return Err(Error::Invalid(format!("{sg_path} is not a media changer")));
         }
         let serial = inquiry::unit_serial(&sg).unwrap_or_default();
-        let addrs = smc::element_addresses(&sg)?;
+        let addrs = again_after_attention(|| smc::element_addresses(&sg))?;
         let info = ChangerInfo {
             vendor: inq.vendor,
             product: inq.product,
@@ -340,7 +354,7 @@ impl Changer for RealChanger {
                 continue;
             }
             let dvcid = kind == ElementType::DataTransfer;
-            for s in smc::read_element_status(&self.sg, kind, first, count, dvcid)? {
+            for s in again_after_attention(|| smc::read_element_status(&self.sg, kind, first, count, dvcid))? {
                 elements.push(Element {
                     drive_serial: s.drive_serial(),
                     drive_product: s.drive_product(),
@@ -357,10 +371,10 @@ impl Changer for RealChanger {
     }
 
     fn move_medium(&mut self, src: u16, dst: u16) -> Result<()> {
-        smc::move_medium(&self.sg, self.addrs.transport.0, src, dst).map_err(Error::Scsi)
+        again_after_attention(|| smc::move_medium(&self.sg, self.addrs.transport.0, src, dst)).map_err(Error::Scsi)
     }
 
     fn rescan(&mut self) -> Result<()> {
-        smc::initialize_element_status(&self.sg).map_err(Error::Scsi)
+        again_after_attention(|| smc::initialize_element_status(&self.sg)).map_err(Error::Scsi)
     }
 }

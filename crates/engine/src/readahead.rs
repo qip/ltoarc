@@ -8,22 +8,26 @@
 //! extents the reader locates on its own, while the consumer works through what is buffered.
 //!
 //! With pacing the reader matches the drive to the consumer instead, the mirror of a paced
-//! backup (`ringbuf::Stepper` with `Side::Read`): the read rate is held steady while the
-//! buffer stays within its band, and stepped toward the consumer's recent rate when the
-//! buffer leaves it and keeps going, within the drive's speed-matching range, so the drive
-//! slows down rather than stopping and changes speed seldom. A tape-to-tape copy paces the
-//! faster drive to the slower one this way. Only a consumer slower than the drive's
+//! backup (a [`Pacer`] with `Side::Read`), within the drive's speed-matching range, so the
+//! drive slows down rather than stopping and changes speed seldom. Once the consumer empties
+//! the buffer it is held until the drive has read a band of it ([`band`]), and then takes it
+//! running free: how fast shows what it can do, which the read rate steps up to. A consumer
+//! slower than the drive is watched while the buffer keeps half its room, and stepped down to
+//! only if it stays slower. What the pacer learnt carries over extents. A tape-to-tape copy
+//! paces the faster drive to the slower one this way. Only a consumer slower than the drive's
 //! slowest speed fills the buffer; then the drive stops, and reads again once the buffer is
 //! nearly empty, so each burst is as long as the buffer allows.
 
 use std::collections::VecDeque;
-use std::sync::{Condvar, Mutex};
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use ltoarc_device::{Error as DevError, Position, ReadStatus, TapeDrive};
 use ltoarc_format::stream::BlockSource;
 
-use crate::ringbuf::{Matched, Pace, Side, Stepper, READ_RESTART};
+use crate::pacer::{band, PaceChange, Pacer, Probe, Side, Sight, PROBE_HINT};
+use crate::ringbuf::{Matched, Pace, READ_RESTART};
 
 /// Blocks `start..=end` of a partition (`end` None: up to the next filemark).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -50,6 +54,14 @@ struct State {
     /// (time, total bytes taken by the consumer) over the last few seconds.
     samples: VecDeque<(Instant, u64)>,
     taken: u64,
+    /// The consumer's rate while it runs free of the buffer.
+    probe: Probe,
+    /// The paced read rate, while it is below the drive's top speed.
+    rate: Option<f64>,
+    /// The consumer found the buffer empty and waits until it holds this much.
+    held: Option<u64>,
+    /// Filemarks, extent jumps and errors queued: these release a held consumer.
+    marks: usize,
 }
 
 impl State {
@@ -63,6 +75,11 @@ impl State {
 
 const RATE_WINDOW: Duration = Duration::from_secs(8);
 
+/// After the drive starts streaming (a read, an extent, a restart after the buffer filled), the
+/// consumer is not held at first: finding the buffer empty then says nothing about it, and
+/// holding it would starve what it feeds (the writing drive of a copy) just as that starts.
+const HOLD_GRACE: Duration = Duration::from_secs(2);
+
 /// The buffer between the reader thread and the consumer.
 pub struct ReadAhead {
     st: Mutex<State>,
@@ -71,6 +88,8 @@ pub struct ReadAhead {
     pace: Option<Pace>,
     /// Rate to start at before the consumer's is known (default: the drive's maximum).
     start_rate: Option<f64>,
+    /// Progress counters: bytes the drive read (`written`), bytes waiting, the buffer's size.
+    meter: Option<Arc<crate::ringbuf::Meter>>,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -82,6 +101,8 @@ pub struct ReadStats {
     pub pauses: u64,
     /// Rates the reads were paced at.
     pub matched: Matched,
+    /// Each change of the paced rate, and why.
+    pub pace_log: Vec<PaceChange>,
     /// Time spent reading (from the first read to the last).
     pub secs: f64,
     /// What the drive reported about its tape motion while reading.
@@ -95,10 +116,17 @@ impl ReadStats {
         self.locates += o.locates;
         self.pauses += o.pauses;
         self.matched.merge(&o.matched);
+        self.pace_log.extend(o.pace_log.iter().cloned());
         self.secs += o.secs;
         if let Some(m) = &o.drive {
             self.drive.get_or_insert_with(Default::default).merge(m);
         }
+    }
+
+    /// For reports, one line per change of the paced rate: "+42 s pace 300 → 120 MB/s:
+    /// read-ahead 51% full, the consumer at 118 MB/s since the read-ahead was nearly empty".
+    pub fn pace_lines(&self) -> Vec<String> {
+        self.pace_log.iter().map(|c| format!("+{:.0} s {c}", c.secs)).collect()
     }
 
     /// For reports: "301.2 MB/s reading, full speed, 1 locate(s), read-ahead buffer full 0
@@ -124,18 +152,52 @@ impl ReadAhead {
     /// starting at `start_rate`.
     pub fn paced(capacity: u64, pace: Option<Pace>, start_rate: Option<f64>) -> ReadAhead {
         ReadAhead {
-            st: Mutex::new(State { q: VecDeque::new(), bytes: 0, done: false, cancelled: false, samples: VecDeque::new(), taken: 0 }),
+            st: Mutex::new(State {
+                q: VecDeque::new(),
+                bytes: 0,
+                done: false,
+                cancelled: false,
+                samples: VecDeque::new(),
+                taken: 0,
+                probe: Probe::new(Side::Read),
+                rate: None,
+                held: None,
+                marks: 0,
+            }),
             cv: Condvar::new(),
             capacity: capacity.max(4 << 20),
             pace,
             start_rate,
+            meter: None,
         }
     }
 
-    /// The consumer's recent rate, and how full the buffer is.
-    fn consumer(&self) -> (Option<f64>, f64) {
+    /// Counting into `meter` as well, for showing progress: what the drive read, and how full
+    /// the read-ahead is.
+    pub fn metered(mut self, meter: Arc<crate::ringbuf::Meter>) -> ReadAhead {
+        meter.capacity.fetch_add(self.capacity, Ordering::Relaxed);
+        meter.rings.fetch_add(1, Ordering::Relaxed);
+        self.meter = Some(meter);
+        self
+    }
+
+    /// What the pacer sees: the buffer's free room, and the consumer.
+    fn sight(&self, now: Instant) -> Sight {
         let st = self.st.lock().unwrap();
-        (st.consumer_rate(), st.bytes as f64 / self.capacity as f64)
+        Sight {
+            now,
+            slack: 1.0 - st.bytes as f64 / self.capacity as f64,
+            moved: st.taken,
+            recent: st.consumer_rate(),
+            free: st.probe.rate(now, Side::Read.probe_min()),
+            hint: self.start_rate,
+        }
+    }
+
+    /// The paced read rate, below the drive's top speed (None: reading at full speed, or
+    /// stopped): only then is the consumer held across a band.
+    fn set_rate(&self, rate: Option<f64>) {
+        self.st.lock().unwrap().rate = rate;
     }
 
     fn push(&self, item: Item, len: u64, stats: &mut ReadStats) -> bool {
@@ -153,6 +215,13 @@ impl ReadAhead {
         if st.cancelled {
             return false;
         }
+        if !matches!(item, Item::Block(..)) {
+            st.marks += 1;
+        }
+        if let Some(m) = &self.meter {
+            m.written.fetch_add(len, Ordering::Relaxed);
+            m.buffered.fetch_add(len, Ordering::Relaxed);
+        }
         st.bytes += len;
         st.q.push_back(item);
         self.cv.notify_all();
@@ -162,6 +231,16 @@ impl ReadAhead {
     fn pop(&self) -> Option<Item> {
         let mut st = self.st.lock().unwrap();
         loop {
+            if let Some(until) = st.held {
+                // Held: until a band is buffered, or something other than data comes.
+                if st.bytes < until && st.marks == 0 && !st.done && !st.cancelled {
+                    st = self.cv.wait(st).unwrap();
+                    continue;
+                }
+                st.held = None;
+                let taken = st.taken;
+                st.probe.release(Instant::now(), taken);
+            }
             if let Some(item) = st.q.pop_front() {
                 if let Item::Block(_, d) = &item {
                     st.bytes -= d.len() as u64;
@@ -173,12 +252,29 @@ impl ReadAhead {
                             st.samples.pop_front();
                         }
                     }
+                    st.probe.sample(now, taken);
+                    if let Some(m) = &self.meter {
+                        m.buffered.fetch_sub(d.len() as u64, Ordering::Relaxed);
+                    }
+                } else {
+                    st.marks -= 1;
                 }
                 self.cv.notify_all();
                 return Some(item);
             }
             if st.done {
                 return None;
+            }
+            // Empty: the consumer caught up with the drive. Waiting on it, it no longer runs
+            // free (its rate would only echo the drive's), so the probe's stretch ends, paced
+            // or not. Paced below its top speed, it is held until the drive has read a band
+            // (sized so that taking it takes about 15 s at the consumer's last measured rate,
+            // 5-25% of the buffer), then takes it running free, which shows what it can do.
+            let now = Instant::now();
+            st.probe.hold(now);
+            if let (Some(r), Some(p)) = (st.rate, self.pace) {
+                let measured = st.probe.rate(now, PROBE_HINT).map(|m| m.rate).or(self.start_rate);
+                st.held = Some(band(self.capacity, r, measured, &p));
             }
             st = self.cv.wait(st).unwrap();
         }
@@ -201,6 +297,10 @@ impl ReadAhead {
         let mut st = self.st.lock().unwrap();
         st.cancelled = true;
         st.q.clear();
+        st.marks = 0;
+        if let Some(m) = &self.meter {
+            m.buffered.fetch_sub(st.bytes, Ordering::Relaxed);
+        }
         st.bytes = 0;
         self.cv.notify_all();
     }
@@ -212,8 +312,18 @@ impl ReadAhead {
         let mut buf = vec![0u8; block_size];
         let mut at: Option<(u8, u64)> = None;
         let mut first: Option<Instant> = None;
-        // Its rate changes are counted in when it is replaced and at the end.
-        let mut step = Stepper::new(Side::Read);
+        // One pacer for the whole read: what it learnt about the consumer carries over extents.
+        let mut pacer = Pacer::new(Side::Read);
+        // The drive starts afresh (a new extent, or after the buffer filled), at what the
+        // consumer was measured at.
+        let mut fresh: bool;
+        // That start follows a full buffer: the consumer's recent rate is then its own. At a new
+        // extent it may only echo the drive (a consumer waiting on it), so it is not used.
+        let mut after_full = false;
+        // The rate the consumer's hold is based on, as last told to the buffer.
+        let mut told: Option<f64> = None;
+        // When the drive last started streaming.
+        let mut streaming: Instant;
         'extents: for (i, e) in extents.iter().enumerate() {
             if i > 0 && !self.push(Item::Jump, 0, &mut stats) {
                 break;
@@ -227,8 +337,8 @@ impl ReadAhead {
             }
             let mut pos = e.start;
             let mut next_due = Instant::now();
-            stats.matched.changes += step.changes;
-            step = Stepper::new(Side::Read);
+            fresh = true;
+            streaming = next_due;
             loop {
                 if e.end.is_some_and(|end| pos > end) {
                     break;
@@ -253,11 +363,24 @@ impl ReadAhead {
                             if stats.pauses > pauses {
                                 // The drive stopped while the buffer drained; start afresh.
                                 next_due = now;
-                                stats.matched.changes += step.changes;
-                                step = Stepper::new(Side::Read);
+                                fresh = true;
+                                after_full = true;
+                                streaming = now;
                             } else {
-                                let (taking, fill) = self.consumer();
-                                let rate = step.next(fill, self.capacity, taking, self.start_rate.unwrap_or(p.max), p);
+                                let sight = self.sight(now);
+                                let rate = if std::mem::take(&mut fresh) {
+                                    let recent = if std::mem::take(&mut after_full) { sight.recent } else { None };
+                                    pacer.start(&Sight { recent, ..sight }, p)
+                                } else {
+                                    pacer.next(&sight, p)
+                                };
+                                stats.pace_log.extend(pacer.take_log());
+                                // At the top speed the consumer is not held: there is nothing faster.
+                                let below = (rate < p.max && now.saturating_duration_since(streaming) >= HOLD_GRACE).then_some(rate);
+                                if below != told {
+                                    self.set_rate(below);
+                                    told = below;
+                                }
                                 if rate >= p.max {
                                     // The consumer keeps up: the drive runs at its own speed.
                                     next_due = now;
@@ -287,13 +410,14 @@ impl ReadAhead {
             }
             at = Some((e.partition, pos));
         }
-        stats.matched.changes += step.changes;
+        stats.matched.changes += pacer.changes;
         stats.secs = first.map_or(0.0, |t| t.elapsed().as_secs_f64());
         if let (Some(a), Some(b)) = (perf0, crate::backup::drive_perf(drive)) {
             stats.drive = Some(crate::backup::Motion::between(&a.read, &b.read));
         }
         let mut st = self.st.lock().unwrap();
         st.done = true;
+        st.rate = None;
         self.cv.notify_all();
         stats
     }

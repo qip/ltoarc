@@ -2,6 +2,8 @@
 //! BLAKE3 hashes, file content hashes, chunk positions, and the volume catalog stream.
 
 use std::collections::{HashMap, HashSet};
+use std::path::Path;
+use std::sync::Arc;
 
 use anyhow::{anyhow, Context, Result};
 use ltoarc_catalog::{Catalog, VolumeRow};
@@ -11,10 +13,11 @@ use ltoarc_format::record::{
 };
 use ltoarc_format::stream::StreamReader;
 
+use crate::backup::{NoProgress, Progress};
 use crate::crypt::{self, Key};
 use crate::hash::{Algo, HashPool};
 use crate::readahead::{Blocks, Extent, ReadAhead, ReadStats};
-use crate::ringbuf::Pace;
+use crate::ringbuf::{Meter, Pace};
 use crate::tapeio::read_label;
 
 #[derive(Debug, Default)]
@@ -60,6 +63,20 @@ pub fn verify_volume(cat: &Catalog, drive: &mut dyn TapeDrive, volume: &VolumeRo
 /// As `verify_volume`, matching the drive's speed to the checks within `pace` (the drive's
 /// speed-matching range) instead of reading at full speed.
 pub fn verify_volume_paced(cat: &Catalog, drive: &mut dyn TapeDrive, volume: &VolumeRow, keys: &[Key], pace: Option<Pace>) -> Result<Report> {
+    verify_volume_with(cat, drive, volume, keys, pace, &mut NoProgress, None)
+}
+
+/// As `verify_volume_paced`, telling `progress` about each file checked and the record bytes
+/// read, and counting the drive's reads and the read-ahead into `meter`.
+pub fn verify_volume_with(
+    cat: &Catalog,
+    drive: &mut dyn TapeDrive,
+    volume: &VolumeRow,
+    keys: &[Key],
+    pace: Option<Pace>,
+    progress: &mut dyn Progress,
+    meter: Option<Arc<Meter>>,
+) -> Result<Report> {
     let label = read_label(drive)?;
     crate::backup::check_label(&label, volume)?;
     let mut report = Report::default();
@@ -82,10 +99,14 @@ pub fn verify_volume_paced(cat: &Catalog, drive: &mut dyn TapeDrive, volume: &Vo
         }
     }
     let ra = ReadAhead::paced(crate::restore::default_read_buffer(), pace, None);
+    let ra = match meter {
+        Some(m) => ra.metered(m),
+        None => ra,
+    };
     let mut hashing = Hashing::default();
     let (stats, result) = std::thread::scope(|s| {
         let reader = s.spawn(|| ra.read(drive, bs, &extents));
-        let r = check_sessions(cat, &ra, svs, keys, &mut report, &mut expected, &mut seen, &mut hashing);
+        let r = check_sessions(cat, &ra, svs, keys, &mut report, &mut expected, &mut seen, &mut hashing, progress);
         ra.cancel();
         (reader.join(), r)
     });
@@ -123,6 +144,7 @@ fn check_sessions(
     expected: &mut HashMap<(i64, i64), Vec<Vec<u8>>>,
     seen: &mut HashSet<(i64, i64)>,
     hashing: &mut Hashing,
+    progress: &mut dyn Progress,
 ) -> Result<()> {
     for sv in svs {
         let session = cat
@@ -160,6 +182,7 @@ fn check_sessions(
                     continue;
                 }
             };
+            progress.data(rec.body.len() as u64, rec.body.len() as u64);
             let body = match crypt::record_body(dek.as_ref(), rec.header.rtype, rec.header.flags, &rec.body) {
                 Ok(b) => b,
                 Err(e) => {
@@ -185,6 +208,7 @@ fn check_sessions(
                         continue;
                     }
                     report.files += 1;
+                    progress.entry(Path::new(&*String::from_utf8_lossy(&m.path)), 0);
                     let hashes = match cat.object_by_seq(session.id, m.id as i64)? {
                         Some(o) => cat.hashes(o.id)?,
                         None => {

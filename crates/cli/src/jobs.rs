@@ -85,6 +85,14 @@ pub struct Job {
     /// tape; see `backup --delete-source`). Not with `map` (snapshots).
     #[serde(default)]
     pub delete_source: bool,
+    /// Backup jobs: "bursts" or "paced" (`backup --pace`; default [backup] pace in the config).
+    pub pace: Option<String>,
+    /// Backup jobs: memory buffer, e.g. "24GiB" (`backup --buffer`).
+    pub buffer: Option<String>,
+    /// Backup jobs: a folder on a fast drive to spool to between bursts (`backup --spool`).
+    pub spool: Option<String>,
+    /// Backup jobs: how much of it to use (`backup --spool-size`).
+    pub spool_size: Option<String>,
     // scrub
     /// Cartridges to scrub (default: all holding sessions).
     pub tapes: Option<String>,
@@ -352,6 +360,11 @@ pub fn run_job(ctx: &Ctx, jobs: &JobsFile, name: &str) -> Result<bool> {
                 }
                 if job.delete_source {
                     args.push("--delete-source".into());
+                }
+                for (flag, value) in [("--pace", &job.pace), ("--buffer", &job.buffer), ("--spool", &job.spool), ("--spool-size", &job.spool_size)] {
+                    if let Some(v) = value {
+                        args.extend([flag.into(), expand(v, &vars)]);
+                    }
                 }
                 args.extend(job.args.iter().map(|a| expand(a, &vars)));
                 let mut summary = String::new();

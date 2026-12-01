@@ -70,6 +70,8 @@ pub struct Options {
     pub chunk_size: usize,
     pub copy: u8,
     pub ring: ringbuf::Config,
+    /// Disk room behind the memory ring (for bursts), split between the drives written at once.
+    pub spool: Option<crate::spool::SpoolConfig>,
     /// Files up to this size are packed together into PACK records.
     pub pack_max: u64,
     /// Raw size at which a pack is closed.
@@ -143,6 +145,7 @@ impl Options {
             chunk_size: DEFAULT_CHUNK,
             copy: 1,
             ring: ringbuf::Config::default_for_host(),
+            spool: None,
             pack_max: 1 << 20,
             pack_target: 16 << 20,
             small_workers: 8,
@@ -171,6 +174,8 @@ pub trait Progress {
     fn entry(&mut self, _path: &Path, _size: u64) {}
     fn data(&mut self, _raw: u64, _stored: u64) {}
     fn warn(&mut self, _msg: &str) {}
+    /// Something worth telling that is not a warning.
+    fn note(&mut self, _msg: &str) {}
     /// Copy `copy` of the session starts writing to a cartridge (`seq` 1 for the copy's first).
     fn volume(&mut self, _barcode: &str, _copy: u8, _seq: u32) {}
 }
@@ -292,13 +297,42 @@ enum LargeMsg {
     End(Box<Prepared>),
 }
 
+impl LargeMsg {
+    fn bytes(&self) -> u64 {
+        match self {
+            LargeMsg::Chunk { stored, .. } => stored.len() as u64,
+            LargeMsg::End(_) => 0,
+        }
+    }
+}
+
+/// A large file's chunks: those read ahead during a cartridge change first ([`read_ahead`]),
+/// then the rest from its reader.
+struct Chunks {
+    ahead: VecDeque<LargeMsg>,
+    rx: Receiver<LargeMsg>,
+}
+
+impl Chunks {
+    fn new(rx: Receiver<LargeMsg>) -> Self {
+        Chunks { ahead: VecDeque::new(), rx }
+    }
+
+    fn try_recv(&mut self) -> std::result::Result<LargeMsg, crossbeam_channel::TryRecvError> {
+        match self.ahead.pop_front() {
+            Some(m) => Ok(m),
+            None => self.rx.try_recv(),
+        }
+    }
+}
+
 enum Unit {
     /// Directory, symlink, hard link, device: a FILE record only.
     Meta(Box<FileMeta>),
     /// File with no data records (empty or unreadable): FILE and FILE_END.
     Done(Box<Prepared>),
     Pack(Box<PackUnit>),
-    Large(Box<FileMeta>, PathBuf, Receiver<LargeMsg>),
+    Large(Box<FileMeta>, PathBuf, Chunks),
     Warn(String),
 }
 
@@ -727,7 +761,7 @@ fn large_worker(
             let _ = units.send(Unit::Warn(w));
         }
         let (ctx, crx) = bounded(4);
-        if units.send(Unit::Large(Box::new(m.clone()), job.path.clone(), crx)).is_err() {
+        if units.send(Unit::Large(Box::new(m.clone()), job.path.clone(), Chunks::new(crx))).is_err() {
             return;
         }
         let mut prep = stream_file(opts, limit, &job, &m, &file, &ctx, &mut warn);
@@ -790,7 +824,7 @@ fn stream_source(opts: &Options, limit: Option<&RateLimit>, stop: &AtomicBool, p
         }
     };
     let (ctx, crx) = bounded(4);
-    if units.send(Unit::Large(Box::new(meta.clone()), src.path.clone(), crx)).is_err() {
+    if units.send(Unit::Large(Box::new(meta.clone()), src.path.clone(), Chunks::new(crx))).is_err() {
         let _ = child.kill();
         return;
     }
@@ -1018,7 +1052,7 @@ struct OpenLarge {
     meta: Box<FileMeta>,
     path: PathBuf,
     oid: i64,
-    rx: Receiver<LargeMsg>,
+    rx: Chunks,
     written: u64,
 }
 
@@ -1097,6 +1131,13 @@ struct Sequencer<'a, 'd> {
     stack: VecDeque<Unit>,
     stack_bytes: u64,
     stack_limit: u64,
+    /// Where metadata and large files come from (clones of what [`schedule`] reads), so a
+    /// cartridge change can read them ahead ([`read_ahead`]).
+    meta_rx: Receiver<Unit>,
+    large_rx: Receiver<Unit>,
+    /// Read ahead during a cartridge change, taken before the channels.
+    ahead_meta: VecDeque<Unit>,
+    ahead_large: VecDeque<Unit>,
 }
 
 fn unit_bytes(u: &Unit) -> u64 {
@@ -1215,17 +1256,19 @@ impl Sequencer<'_, '_> {
         let (cap, high) = match capacity {
             Some((remaining, _)) => {
                 let cap = ring_cap.min((remaining / 4).max(4 << 20));
-                (cap, ring_high.min(cap / 2))
+                (cap, ring_high.min(cap))
             }
             None => (ring_cap, ring_high),
         };
         let lane = &mut self.lanes[l];
         lane.ring.new_volume(cap, high, lane.pace);
-        // Take data while there is still room for the buffer and for the trailer and volume
-        // catalog after it (at least 1% of the cartridge). Data records are checked before
-        // they are appended (`make_room`), so none crosses the line.
+        // Take data while there is still room for the trailer and volume catalog after it (at
+        // least 1% of the cartridge). The budget counts data as it enters the buffer, and a
+        // cartridge change writes out what is buffered first, so the buffer needs no room of
+        // its own. Data records are checked before they are appended (`make_room`), so none
+        // crosses the line.
         let tail = 4 * label.block_size as u64 + (1 << 20);
-        lane.budget = capacity.map(|(remaining, max)| remaining.saturating_sub(cap + tail.max(max / 100)));
+        lane.budget = capacity.map(|(remaining, max)| remaining.saturating_sub(tail.max(max / 100)));
         lane.data_records = 0;
         lane.perf_before = drive_perf(drive);
         if let Err(e) = vci::mark_open(drive, label.volume_uuid, self.sid64, start) {
@@ -1337,7 +1380,52 @@ impl Sequencer<'_, '_> {
     }
 
     /// Lane `l`'s cartridge is full: end this part of the session and continue on the next.
+    /// Meanwhile the source is read ahead into memory (what the drained buffer may hold), so
+    /// the next cartridge starts with a full buffer instead of the source starting from rest
+    /// once it is loaded.
     fn switch_volume(&mut self, l: usize) -> Result<()> {
+        let ring = self.lanes[l].ring;
+        let sources = AheadSources {
+            meta: self.meta_rx.clone(),
+            large: self.large_rx.clone(),
+            small: if self.small_open { self.small_rx.clone() } else { crossbeam_channel::never() },
+            open: self.lanes.iter().map(|lane| lane.open.as_ref().map(|o| o.rx.rx.clone())).collect(),
+        };
+        let (stop, done) = (self.stop, AtomicBool::new(false));
+        let (switched, ahead) = std::thread::scope(|s| {
+            let reader = s.spawn(|| read_ahead(stop, &done, ring, sources));
+            let switched = self.change_volume(l);
+            done.store(true, Ordering::Relaxed);
+            (switched, reader.join())
+        });
+        let ahead = ahead.map_err(|_| anyhow!("read-ahead thread panicked"))?;
+        let bytes = ahead.bytes;
+        self.take_ahead(ahead);
+        switched?;
+        if bytes > 0 {
+            let (v, unit) = if bytes >= 1_000_000_000 { (bytes as f64 / 1e9, "GB") } else { (bytes as f64 / 1e6, "MB") };
+            self.progress.note(&format!("read {v:.1} {unit} of the source ahead while changing cartridges"));
+        }
+        Ok(())
+    }
+
+    /// Hand what [`read_ahead`] read to where the sequencer takes it from, ahead of anything
+    /// read ahead before and still waiting (so the order stays as read).
+    fn take_ahead(&mut self, a: Ahead) {
+        self.ahead_meta.extend(a.meta);
+        for u in a.small {
+            self.stack_bytes += unit_bytes(&u);
+            self.stack.push_back(u);
+        }
+        for (lane, chunks) in self.lanes.iter_mut().zip(a.open) {
+            if let Some(o) = lane.open.as_mut() {
+                o.rx.ahead.extend(chunks);
+            }
+        }
+        self.ahead_large.extend(a.large);
+    }
+
+    fn change_volume(&mut self, l: usize) -> Result<()> {
         let end = VolumeEnd {
             session: self.lanes[l].begin.session,
             volume_seq: self.lanes[l].begin.volume_seq,
@@ -1661,7 +1749,7 @@ impl Sequencer<'_, '_> {
                     for &l in &lanes {
                         let lane = &mut self.lanes[l];
                         lane.file_volumes = vec![lane.volume.barcode.clone()];
-                        let rx = rx.take().unwrap_or_else(crossbeam_channel::never);
+                        let rx = rx.take().unwrap_or_else(|| Chunks::new(crossbeam_channel::never()));
                         lane.open = Some(OpenLarge { meta: m.clone(), path: path.clone(), oid, rx, written: 0 });
                     }
                     for &l in &lanes {
@@ -1847,6 +1935,128 @@ enum Event {
     Chunk(usize, Option<LargeMsg>),
 }
 
+/// What [`read_ahead`] reads from: clones of the sequencer's channels, and the chunk
+/// channel of each lane's open large file.
+struct AheadSources {
+    meta: Receiver<Unit>,
+    large: Receiver<Unit>,
+    small: Receiver<Unit>,
+    open: Vec<Option<Receiver<LargeMsg>>>,
+}
+
+/// Source data read ahead during a cartridge change, in the order it came per channel.
+#[derive(Default)]
+struct Ahead {
+    meta: Vec<Unit>,
+    small: Vec<Unit>,
+    /// Per lane: further chunks of its open large file.
+    open: Vec<Vec<LargeMsg>>,
+    /// Large files that came meanwhile, each with the chunks read of it so far.
+    large: Vec<Unit>,
+    /// Data bytes held (as stored).
+    bytes: u64,
+}
+
+/// Large files a cartridge change reads ahead at most (each holds a reader busy).
+const AHEAD_FILES: usize = 64;
+
+/// While a lane changes cartridges, keep taking what the source readers deliver, until `done`
+/// (or `stop`). Data is held in memory up to what `ring` may use and does not hold now (it is
+/// drained during the change), so memory use stays within the configured buffer. The data is
+/// not framed into blocks yet: which cartridge it goes to is not known until it is loaded.
+fn read_ahead(stop: &AtomicBool, done: &AtomicBool, ring: &Ring, src: AheadSources) -> Ahead {
+    use crossbeam_channel::Select;
+    enum Got {
+        Meta(Option<Unit>),
+        Small(Option<Unit>),
+        Large(Option<Unit>),
+        Open(usize, Option<LargeMsg>),
+        New(usize, Option<LargeMsg>),
+    }
+    let mut a = Ahead { open: src.open.iter().map(|_| Vec::new()).collect(), ..Default::default() };
+    let mut open: Vec<Option<Receiver<LargeMsg>>> = src.open;
+    // Chunk channels of the large files that came meanwhile (None once their reader is done).
+    let mut new: Vec<Option<Receiver<LargeMsg>>> = Vec::new();
+    let (mut meta_ok, mut small_ok, mut large_ok) = (true, true, true);
+    while !done.load(Ordering::Relaxed) && !stop.load(Ordering::Relaxed) {
+        let (in_ring, mem) = ring.memory();
+        let room = a.bytes + in_ring < mem;
+        let got = {
+            let mut sel = Select::new();
+            let mut ops: Vec<(usize, u8, usize)> = Vec::new(); // (operation, kind, index)
+            if meta_ok {
+                ops.push((sel.recv(&src.meta), 0, 0));
+            }
+            if room {
+                if small_ok {
+                    ops.push((sel.recv(&src.small), 1, 0));
+                }
+                for (i, rx) in open.iter().enumerate() {
+                    if let Some(rx) = rx {
+                        ops.push((sel.recv(rx), 3, i));
+                    }
+                }
+                for (i, rx) in new.iter().enumerate() {
+                    if let Some(rx) = rx {
+                        ops.push((sel.recv(rx), 4, i));
+                    }
+                }
+                if large_ok && a.large.len() < AHEAD_FILES {
+                    ops.push((sel.recv(&src.large), 2, 0));
+                }
+            }
+            if ops.is_empty() {
+                std::thread::sleep(Duration::from_millis(20));
+                continue;
+            }
+            match sel.select_timeout(Duration::from_millis(20)) {
+                Err(_) => continue,
+                Ok(op) => {
+                    let &(_, kind, i) = ops.iter().find(|(k, _, _)| *k == op.index()).expect("selected operation");
+                    match kind {
+                        0 => Got::Meta(op.recv(&src.meta).ok()),
+                        1 => Got::Small(op.recv(&src.small).ok()),
+                        2 => Got::Large(op.recv(&src.large).ok()),
+                        3 => Got::Open(i, op.recv(open[i].as_ref().expect("selected")).ok()),
+                        _ => Got::New(i, op.recv(new[i].as_ref().expect("selected")).ok()),
+                    }
+                }
+            }
+        };
+        match got {
+            Got::Meta(Some(u)) => a.meta.push(u),
+            Got::Meta(None) => meta_ok = false,
+            Got::Small(Some(u)) => {
+                a.bytes += unit_bytes(&u);
+                a.small.push(u);
+            }
+            Got::Small(None) => small_ok = false,
+            Got::Large(Some(u)) => {
+                if let Unit::Large(_, _, c) = &u {
+                    new.push(Some(c.rx.clone()));
+                } else {
+                    new.push(None);
+                }
+                a.large.push(u);
+            }
+            Got::Large(None) => large_ok = false,
+            Got::Open(i, Some(m)) => {
+                a.bytes += m.bytes();
+                a.open[i].push(m);
+            }
+            Got::Open(i, None) => open[i] = None,
+            Got::New(i, Some(m)) => {
+                a.bytes += m.bytes();
+                if let Unit::Large(_, _, c) = &mut a.large[i] {
+                    c.ahead.push_back(m);
+                }
+            }
+            Got::New(i, None) => new[i] = None,
+        }
+    }
+    a
+}
+
 /// Feed the sequencer: metadata as it comes; large files first and whole, one per lane at a
 /// time; small-file packs stacked in memory and written to lanes between large files: when
 /// the stack is full, when no large file is outstanding, or when a lane's drive is running
@@ -1863,6 +2073,10 @@ fn schedule(
     let started = Instant::now();
     let (mut meta_open, mut large_open) = (true, true);
     loop {
+        // What a cartridge change read ahead comes first.
+        while let Some(u) = seq.ahead_meta.pop_front() {
+            seq.route(u)?;
+        }
         while meta_open {
             match meta_rx.try_recv() {
                 Ok(u) => seq.route(u)?,
@@ -1875,7 +2089,7 @@ fn schedule(
         let mut progressed = false;
         for l in 0..seq.lanes.len() {
             for _ in 0..4 {
-                let msg = match &seq.lanes[l].open {
+                let msg = match seq.lanes[l].open.as_mut() {
                     Some(o) => o.rx.try_recv(),
                     None => break,
                 };
@@ -1894,7 +2108,12 @@ fn schedule(
             }
         }
         // A free lane takes the next large file (closing: drop them).
-        while large_open && (seq.free_slot().is_some() || seq.full) {
+        while !seq.ahead_large.is_empty() && (seq.free_slot().is_some() || seq.full) {
+            let u = seq.ahead_large.pop_front().expect("not empty");
+            seq.route(u)?;
+            progressed = true;
+        }
+        while large_open && seq.ahead_large.is_empty() && (seq.free_slot().is_some() || seq.full) {
             match large_rx.try_recv() {
                 Ok(u) => {
                     seq.route(u)?;
@@ -1905,7 +2124,7 @@ fn schedule(
             }
         }
         // Stacked small files go to free lanes (also while other lanes stream large files).
-        let large_outstanding = large_open && pending.load(Ordering::Relaxed) > 0;
+        let large_outstanding = !seq.ahead_large.is_empty() || (large_open && pending.load(Ordering::Relaxed) > 0);
         let discovering = !walk_done.load(Ordering::Relaxed) && started.elapsed() < startup_window;
         if !seq.stack.is_empty() && seq.free_slot().is_some() {
             if seq.stack_bytes >= seq.stack_limit {
@@ -1927,7 +2146,7 @@ fn schedule(
             seq.stack_bytes = 0;
         }
         let busy = seq.lanes.iter().any(|l| l.open.is_some());
-        if !meta_open && !large_open && !seq.small_open && seq.stack.is_empty() && !busy {
+        if !meta_open && !large_open && !seq.small_open && seq.stack.is_empty() && !busy && seq.ahead_large.is_empty() && seq.ahead_meta.is_empty() {
             return Ok(());
         }
         let event = {
@@ -1938,7 +2157,7 @@ fn schedule(
                 ops.push((sel.recv(meta_rx), None));
                 kinds.push(0);
             }
-            if large_open && (seq.free_slot().is_some() || seq.full) {
+            if large_open && seq.ahead_large.is_empty() && (seq.free_slot().is_some() || seq.full) {
                 ops.push((sel.recv(large_rx), None));
                 kinds.push(1);
             }
@@ -1948,7 +2167,7 @@ fn schedule(
             }
             for (l, lane) in seq.lanes.iter().enumerate() {
                 if let Some(o) = &lane.open {
-                    ops.push((sel.recv(&o.rx), Some(l)));
+                    ops.push((sel.recv(&o.rx.rx), Some(l)));
                     kinds.push(3);
                 }
             }
@@ -1960,7 +2179,7 @@ fn schedule(
                         (0, _) => Event::Meta(op.recv(meta_rx).ok()),
                         (1, _) => Event::Large(op.recv(large_rx).ok()),
                         (2, _) => Event::Small(op.recv(&seq.small_rx).ok()),
-                        (_, Some(l)) => Event::Chunk(l, op.recv(&seq.lanes[l].open.as_ref().expect("open").rx).ok()),
+                        (_, Some(l)) => Event::Chunk(l, op.recv(&seq.lanes[l].open.as_ref().expect("open").rx.rx).ok()),
                         _ => unreachable!(),
                     }
                 }
@@ -2080,15 +2299,19 @@ pub fn backup_copies(
         None => (None, None),
     };
     let n = starts.len() as u64;
-    let lane_ring = ((opts.ring.capacity / n).max(4 << 20), (opts.ring.high / n).max(1 << 20));
+    // Each lane's share of the memory and the spool; its room for a cartridge is both.
+    let lane_mem = (opts.ring.capacity / n).max(4 << 20);
+    let lane_spool = opts.spool.as_ref().map(|c| crate::spool::SpoolConfig { dir: c.dir.clone(), size: c.size / n });
+    let lane_ring = (lane_mem + lane_spool.as_ref().map_or(0, |c| c.size), (opts.ring.high / n).max(1 << 20));
     let rings: Vec<Ring> = starts
         .iter()
         .map(|_| {
-            let cfg = ringbuf::Config { capacity: lane_ring.0, high: lane_ring.1, pace: None };
+            let cfg = ringbuf::Config { capacity: lane_mem, high: lane_ring.1, pace: None, hint: opts.ring.hint, drive_rate: opts.ring.drive_rate };
             match &opts.meter {
                 Some(m) => Ring::metered(cfg, m.clone()),
                 None => Ring::new(cfg),
             }
+            .spooled(lane_spool.clone())
         })
         .collect();
     let mut first: Vec<(VolumeRow, Option<ringbuf::Pace>)> = Vec::new();
@@ -2187,6 +2410,10 @@ pub fn backup_copies(
             stack: VecDeque::new(),
             stack_bytes: 0,
             stack_limit: 0,
+            meta_rx: crossbeam_channel::never(),
+            large_rx: crossbeam_channel::never(),
+            ahead_meta: VecDeque::new(),
+            ahead_large: VecDeque::new(),
         };
         for (l, (volume, _)) in first.iter().enumerate() {
             seq.start_volume(l, volume.clone())?;
@@ -2194,8 +2421,14 @@ pub fn backup_copies(
         let total_ring: u64 = rings.iter().map(|r| r.config().capacity).sum();
         seq.stack_limit = opts.stack.unwrap_or(total_ring / 4).max(opts.pack_target as u64);
 
+        let watch_done = AtomicBool::new(false);
         let (writer_results, run) = std::thread::scope(|s| {
             let writers: Vec<_> = rings.iter().zip(&drives).map(|(ring, drive)| s.spawn(move || ring.write_to(drive))).collect();
+            // Gives buffer memory back when other programs need it.
+            let watcher = {
+                let (rings, done, meter) = (&rings, &watch_done, opts.meter.as_deref());
+                s.spawn(move || crate::memwatch::watch(rings, done, meter))
+            };
             let (small_tx, small_rx) = bounded::<Job>(4096);
             let (large_tx, large_rx) = bounded::<Job>(16);
             let (meta_tx, meta_rx) = bounded::<Unit>(1024);
@@ -2317,6 +2550,7 @@ pub fn backup_copies(
                 }
                 Ok((std::mem::take(&mut walker.warnings), counts))
             });
+            (seq.meta_rx, seq.large_rx) = (meta_rx.clone(), large_u_rx.clone());
             let run = schedule(&mut seq, &meta_rx, &large_u_rx, pending, walk_done, opts.startup_window);
             // Whatever happened, let every thread finish. A queued large-file unit holds the
             // receiver its worker may be blocked sending chunks to, and channels keep queued
@@ -2324,6 +2558,9 @@ pub fn backup_copies(
             stop.store(true, Ordering::Relaxed);
             drop(meta_rx);
             seq.small_rx = crossbeam_channel::never();
+            (seq.meta_rx, seq.large_rx) = (crossbeam_channel::never(), crossbeam_channel::never());
+            seq.ahead_meta.clear();
+            seq.ahead_large.clear();
             for l in seq.lanes.iter_mut() {
                 l.open = None;
             }
@@ -2365,6 +2602,10 @@ pub fn backup_copies(
                 .into_iter()
                 .map(|w| w.join().map_err(|_| anyhow!("writer thread panicked")).and_then(|r| r.map_err(|e| anyhow!(e))))
                 .collect();
+            watch_done.store(true, Ordering::Relaxed);
+            if let Some(m) = watcher.join().ok().and_then(|w| w.describe()) {
+                seq.warn(m);
+            }
             (wr, run)
         });
         run?;
@@ -2382,11 +2623,20 @@ pub fn backup_copies(
                     "matched_max_mbps": (w.matched.bytes > 0).then(|| w.matched.max / 1e6),
                 });
                 if let Some(m) = lane.motion {
-                    j["pauses"] = m.pauses.into();
-                    j["paused_seconds"] = m.paused_secs.into();
+                    // IBM's terms: holdoffs (LP 37h "Write Pauses") are the drive's buffer
+                    // full, the host waiting; thrashing is the tape accelerating, decelerating
+                    // or backhitching.
+                    j["holdoffs"] = m.holdoffs.into();
+                    j["held_seconds"] = m.held_secs.into();
+                    j["unheld_seconds"] = m.unheld_secs.into();
+                    j["thrashing_seconds"] = m.thrash_secs.into();
+                    j["ratios_disagree"] = m.disagree.into();
+                    j["useful_seconds"] = m.useful_secs.into();
+                    j["retries"] = m.retries.into();
                     j["cycles"] = m.cycles.into();
+                    j["wraps"] = m.wraps.into();
                     j["speed_changes"] = m.speed_changes.into();
-                    j["streaming_seconds"] = m.streaming_secs.into();
+                    j["speed_forced"] = m.speed_forced.into();
                 }
                 j
             })
@@ -2445,22 +2695,34 @@ fn remaining_capacity(drive: &mut dyn TapeDrive) -> Option<(u64, u64)> {
     Some((remaining, mib(0x0001).unwrap_or(remaining)))
 }
 
-/// The drive's own record of tape motion in one mode (writing or reading) since the
-/// cartridge was loaded: IBM LP 37h subpage 60h ("Mode Phase Timing Windows"). All are
-/// running counts, so what happened between two snapshots is their difference.
+/// The drive's own record of tape motion in one mode (writing or reading) since the cartridge
+/// was loaded, in IBM's terms (LTO SCSI Reference GA32-0928-08, LP 37h subpage 60h "Mode
+/// Phase Timing Windows", Table 300; LP 33h/34h for retries). Running counts and ratios for the
+/// mount, so what happened between two snapshots is their difference.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct ModePerf {
-    /// Times the drive entered the mode (1000h, 1200h).
+    /// Write/Read Cycles (1000h, 1200h).
     pub cycles: u64,
-    /// Times it paused in the mode: its buffer ran dry while writing, or filled while
-    /// reading (1001h, 1201h).
-    pub pauses: u64,
-    /// Milliseconds streaming in the mode (media phase timing 2010h, 2030h) and paused
+    /// Write/Read Pauses (1001h, 1201h): times the drive held the host off, its buffer full
+    /// while writing (empty while reading). Flow control: the tape keeps moving.
+    pub holdoffs: u64,
+    /// Milliseconds in the mode with the host not held off (2010h, 2030h), and held off
     /// (2020h, 2040h).
-    pub streaming_ms: u64,
-    pub paused_ms: u64,
-    /// "Speed Changes" (21F1h, 23F1h).
+    pub unheld_ms: u64,
+    pub held_ms: u64,
+    /// Tape Thrashing (21A7h, 23A7h): share of the time in the mode spent accelerating,
+    /// decelerating or backhitching, in 1/65536 percent: shoe-shining.
+    pub thrashing: Option<u64>,
+    /// Tape Efficiency (21A8h, 23A8h): share of it usefully moving and ready, likewise.
+    pub efficiency: Option<u64>,
+    /// Wrap Change Count (2110h, 2310h).
+    pub wraps: u64,
+    /// Speed Changes (21F0h, 23F0h) and Speed Forced (21F1h, 23F1h).
     pub speed_changes: u64,
+    pub speed_forced: u64,
+    /// Total Retries: Media ERP actions, each a backhitch and retry (write LP 33h 0008h, read
+    /// LP 34h 0015h).
+    pub retries: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -2471,82 +2733,167 @@ pub struct DrivePerf {
 
 pub fn drive_perf(drive: &mut dyn TapeDrive) -> Option<DrivePerf> {
     let page = drive.log_page(0x37, 0x60).ok()?;
-    // Media phase aspects: 1 write, 2 write pause, 3 read, 4 read pause.
-    let mode = |base: u16, phase: u16| -> Option<ModePerf> {
+    let mut retries = |p: u8, code: u16| drive.log_page(p, 0).ok().and_then(|l| l.u64(code));
+    let (write_retries, read_retries) = (retries(0x33, 0x0008), retries(0x34, 0x0015));
+    // Media phase aspects: 1 write, 2 write held off, 3 read, 4 read held off.
+    let mode = |base: u16, phase: u16, retries: Option<u64>| -> Option<ModePerf> {
         Some(ModePerf {
             cycles: page.u64(base)?,
-            pauses: page.u64(base + 1).unwrap_or(0),
-            streaming_ms: page.u64(0x2000 | phase << 4).unwrap_or(0),
-            paused_ms: page.u64(0x2000 | (phase + 1) << 4).unwrap_or(0),
-            // 2?F1h counts them (2?F0h, a time, stays 0 on the IBM LTO-8).
-            speed_changes: page.u64(0x20F1 | phase << 8).unwrap_or(0),
+            holdoffs: page.u64(base + 1).unwrap_or(0),
+            unheld_ms: page.u64(0x2000 | phase << 4).unwrap_or(0),
+            held_ms: page.u64(0x2000 | (phase + 1) << 4).unwrap_or(0),
+            thrashing: page.u64(0x20A7 | phase << 8),
+            efficiency: page.u64(0x20A8 | phase << 8),
+            wraps: page.u64(0x2010 | phase << 8).unwrap_or(0),
+            speed_changes: page.u64(0x20F0 | phase << 8).unwrap_or(0),
+            speed_forced: page.u64(0x20F1 | phase << 8).unwrap_or(0),
+            retries,
         })
     };
-    Some(DrivePerf { write: mode(0x1000, 1)?, read: mode(0x1200, 3)? })
+    Some(DrivePerf { write: mode(0x1000, 1, write_retries)?, read: mode(0x1200, 3, read_retries)? })
 }
 
 /// What the drive did in one mode between two snapshots.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct Motion {
     pub cycles: u64,
-    pub pauses: u64,
-    pub streaming_secs: f64,
-    pub paused_secs: f64,
+    /// Times the drive held the host off (its buffer full while writing, empty while reading),
+    /// and for how long: flow control, the tape keeps moving.
+    pub holdoffs: u64,
+    pub held_secs: f64,
+    /// Time in the mode with the host not held off.
+    pub unheld_secs: f64,
+    /// Of that, time spent accelerating, decelerating or backhitching (shoe-shining), and time
+    /// usefully moving, from the drive's ratios for the mount.
+    pub thrash_secs: Option<f64>,
+    pub useful_secs: Option<f64>,
+    pub wraps: u64,
     pub speed_changes: u64,
+    pub speed_forced: u64,
+    /// Error recovery actions, each a backhitch and retry.
+    pub retries: Option<u64>,
+    /// The drive's thrashing and efficiency ratios cannot both be true for this stretch (they
+    /// add up to well over the time in the mode), so the thrashing figure is left out. Seen
+    /// reading on an LTO-8 HH drive: over a stretch of streaming the read thrashing ratio
+    /// moved by either none or all of the stretch's time, while efficiency stayed near 100%.
+    pub disagree: bool,
 }
+
+/// Thrashing and efficiency may add up to a little over the time in the mode (efficiency
+/// counts "moving and ready"); beyond this they contradict each other.
+const RATIOS_OVER: f64 = 1.1;
 
 impl Motion {
     pub fn between(a: &ModePerf, b: &ModePerf) -> Motion {
+        // A ratio for the mount, weighted by the time in the mode, gives this stretch's share.
+        let part = |ra: Option<u64>, rb: Option<u64>| -> Option<f64> {
+            let share = |r: u64| r as f64 / 65536.0 / 100.0;
+            Some(((share(rb?) * b.unheld_ms as f64 - share(ra?) * a.unheld_ms as f64) / 1e3).max(0.0))
+        };
+        let unheld_secs = b.unheld_ms.saturating_sub(a.unheld_ms) as f64 / 1e3;
+        let (thrash, useful) = (part(a.thrashing, b.thrashing), part(a.efficiency, b.efficiency));
+        // Half a second of slack: the ratios are rounded, and a short stretch magnifies that.
+        let disagree = matches!((thrash, useful), (Some(t), Some(u)) if t + u > RATIOS_OVER * unheld_secs + 0.5);
         Motion {
             cycles: b.cycles.saturating_sub(a.cycles),
-            pauses: b.pauses.saturating_sub(a.pauses),
-            streaming_secs: b.streaming_ms.saturating_sub(a.streaming_ms) as f64 / 1e3,
-            paused_secs: b.paused_ms.saturating_sub(a.paused_ms) as f64 / 1e3,
+            holdoffs: b.holdoffs.saturating_sub(a.holdoffs),
+            held_secs: b.held_ms.saturating_sub(a.held_ms) as f64 / 1e3,
+            unheld_secs,
+            thrash_secs: if disagree { None } else { thrash },
+            useful_secs: useful,
+            wraps: b.wraps.saturating_sub(a.wraps),
             speed_changes: b.speed_changes.saturating_sub(a.speed_changes),
+            speed_forced: b.speed_forced.saturating_sub(a.speed_forced),
+            retries: b.retries.zip(a.retries).map(|(y, x)| y.saturating_sub(x)),
+            disagree,
         }
     }
 
     pub fn merge(&mut self, o: &Motion) {
+        let add = |a: Option<f64>, b: Option<f64>| match (a, b) {
+            (Some(x), Some(y)) => Some(x + y),
+            (x, y) => x.or(y),
+        };
         self.cycles += o.cycles;
-        self.pauses += o.pauses;
-        self.streaming_secs += o.streaming_secs;
-        self.paused_secs += o.paused_secs;
+        self.holdoffs += o.holdoffs;
+        self.held_secs += o.held_secs;
+        self.unheld_secs += o.unheld_secs;
+        // A total missing a part it cannot vouch for would read low: none at all, then.
+        self.disagree |= o.disagree;
+        self.thrash_secs = if self.disagree { None } else { add(self.thrash_secs, o.thrash_secs) };
+        self.useful_secs = add(self.useful_secs, o.useful_secs);
+        self.wraps += o.wraps;
         self.speed_changes += o.speed_changes;
+        self.speed_forced += o.speed_forced;
+        self.retries = match (self.retries, o.retries) {
+            (Some(x), Some(y)) => Some(x + y),
+            (x, y) => x.or(y),
+        };
     }
 
-    /// Writing: "streaming 21.0 s at about 152 MB/s; 0 pause(s) (0.0 s stopped); 1
-    /// cycle(s), 0 speed change(s)". A write pause is the drive stopping because its
-    /// buffer ran dry.
-    pub fn describe_write(&self, bytes: u64) -> String {
-        let mut out = format!("streaming {:.1} s", self.streaming_secs);
-        if self.streaming_secs > 0.0 {
-            out += &format!(" at about {:.0} MB/s", bytes as f64 / self.streaming_secs / 1e6);
+    /// Share of the time in the mode spent accelerating, decelerating or backhitching.
+    pub fn thrash_share(&self) -> Option<f64> {
+        self.thrash_secs.map(|t| t / self.unheld_secs.max(1e-3))
+    }
+
+    /// "thrashing 2.1 s (2.6%: accelerating, decelerating, backhitching), tape efficiency 97%".
+    fn thrashing(&self) -> String {
+        let mut out = match (self.thrash_secs, self.thrash_share()) {
+            (Some(t), Some(s)) => format!("thrashing {t:.1} s ({:.1}%: accelerating, decelerating, backhitching)", s * 100.0),
+            _ if self.disagree => "thrashing not shown (the drive's thrashing and efficiency ratios contradict each other)".into(),
+            _ => "thrashing not reported".into(),
+        };
+        if let Some(u) = self.useful_secs {
+            out += &format!(", tape efficiency {:.0}%", 100.0 * u / self.unheld_secs.max(1e-3));
         }
-        out += &format!(
-            "; {} pause(s) ({:.1} s stopped); {} cycle(s), {} speed change(s)",
-            self.pauses, self.paused_secs, self.cycles, self.speed_changes
-        );
+        if let Some(r) = self.retries {
+            out += &format!(", {r} error recovery retr{}", if r == 1 { "y" } else { "ies" });
+        }
         out
     }
 
+    /// Writing: "2.1 s thrashing (2.6%: accelerating, decelerating, backhitching), tape
+    /// efficiency 97%, 0 error recovery retries; 81.7 s writing, plus 39.2 s with the host held
+    /// off 913 time(s) (buffer full; the tape keeps moving); 14 write cycle(s), 0 wrap
+    /// change(s), 0 speed change(s), 0 forced".
+    pub fn describe_write(&self, _bytes: u64) -> String {
+        format!(
+            "{}; {:.1} s writing, plus {:.1} s with the host held off {} time(s) (buffer full; the tape keeps moving); {} write cycle(s), {} wrap change(s), {} speed change(s), {} forced",
+            self.thrashing(),
+            self.unheld_secs,
+            self.held_secs,
+            self.holdoffs,
+            self.cycles,
+            self.wraps,
+            self.speed_changes,
+            self.speed_forced
+        )
+    }
+
     /// Reading: the tape starts once per locate, and every further read cycle is a restart
-    /// after a stop. (The drive's read-pause count is not one: on an LTO-8 it rose by
-    /// about 80 per GB even while the drive delivered its full 300 MB/s.)
+    /// after a stop; the host held off means it waited on the drive (buffer empty).
     pub fn describe_read(&self, bytes: u64, locates: u64) -> String {
-        let secs = self.streaming_secs + self.paused_secs;
+        let secs = self.unheld_secs + self.held_secs;
         let mut out = format!("{} stop(s) (tape restarts beyond one per locate)", self.cycles.saturating_sub(locates));
         if secs > 0.0 {
             out += &format!(", about {:.0} MB/s over {:.1} s in read mode", bytes as f64 / secs / 1e6, secs);
         }
-        out += &format!(", {} read pause(s) logged, {} speed change(s)", self.pauses, self.speed_changes);
+        out += &format!(
+            "; {}; host held off {} time(s) for {:.1} s (buffer empty); {} wrap change(s), {} speed change(s), {} forced",
+            self.thrashing(),
+            self.holdoffs,
+            self.held_secs,
+            self.wraps,
+            self.speed_changes,
+            self.speed_forced
+        );
         out
     }
 }
 
-/// (write cycles, write pauses) for the current mount, from IBM LP 37h subpage 60h.
-pub fn perf_counters(drive: &mut dyn TapeDrive) -> Option<(u64, u64)> {
-    let page = drive.log_page(0x37, 0x60).ok()?;
-    Some((page.u64(0x1000)?, page.u64(0x1001)?))
+/// The drive's write-mode counters for the current mount.
+pub fn perf_counters(drive: &mut dyn TapeDrive) -> Option<ModePerf> {
+    drive_perf(drive).map(|p| p.write)
 }
 
 pub fn check_label(label: &VolumeLabel, volume: &VolumeRow) -> Result<()> {
@@ -2632,4 +2979,33 @@ pub fn session_start(cat: &Catalog, session_id: i64, volume_id: i64) -> Result<O
         .into_iter()
         .find(|v| v.volume_id == volume_id)
         .map(|v| Position { partition: v.partition as u8, object: v.start_object as u64 }))
+}
+
+#[cfg(test)]
+mod motion_tests {
+    use super::*;
+
+    fn at(unheld_ms: u64, thrash_pct: f64, eff_pct: f64) -> ModePerf {
+        let r = |p: f64| Some((p * 65536.0) as u64);
+        ModePerf { unheld_ms, thrashing: r(thrash_pct), efficiency: r(eff_pct), ..Default::default() }
+    }
+
+    #[test]
+    fn contradictory_ratios_leave_thrashing_out() {
+        // Writing: thrashing and efficiency fit in the time: shown.
+        let m = Motion::between(&at(43_200, 30.0, 39.0), &at(71_600, 23.44, 52.53));
+        assert!(!m.disagree);
+        assert!(m.thrash_secs.is_some());
+        // Read back after a locate (the same drive): the thrashing ratio moved by all of the
+        // stretch while efficiency said it streamed. Both cannot be true: left out.
+        let m = Motion::between(&at(35_000, 68.75, 93.74), &at(36_600, 70.12, 94.01));
+        assert!(m.disagree);
+        assert_eq!(m.thrash_secs, None);
+        assert!(m.useful_secs.is_some());
+        // A total over such a stretch has no thrashing figure either.
+        let mut sum = Motion::between(&at(0, 0.0, 0.0), &at(10_000, 1.0, 95.0));
+        assert!(sum.thrash_secs.is_some());
+        sum.merge(&m);
+        assert_eq!(sum.thrash_secs, None);
+    }
 }

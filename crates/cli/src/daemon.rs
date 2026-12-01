@@ -155,14 +155,14 @@ pub(crate) fn terminate(child: &Child) {
 }
 
 /// The line of a log that says how it ended: an error, else the result line of a backup or
-/// restore, else the last line that is not a drive report.
+/// restore, else the last line that is not a drive report or about putting cartridges back.
 fn summary_of(log: &Path) -> String {
     let text = std::fs::read_to_string(log).unwrap_or_default();
     let lines: Vec<&str> = text.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
     let last = |f: &dyn Fn(&str) -> bool| lines.iter().rev().find(|l| f(l)).copied();
     last(&|l| l.starts_with("error"))
         .or_else(|| last(&|l| l.starts_with("session ") || l.starts_with("restored ")))
-        .or_else(|| last(&|l| !["drive ", "dest ", "source "].iter().any(|p| l.starts_with(p))))
+        .or_else(|| last(&|l| !["drive ", "dest ", "source ", "unloading ", "put back "].iter().any(|p| l.starts_with(p))))
         .or_else(|| lines.last().copied())
         .map(|l| l.chars().take(200).collect())
         .unwrap_or_default()
@@ -319,6 +319,7 @@ pub fn serve(ctx: &Ctx, jobs_path: Option<&Path>, web: Option<String>) -> Result
             child_args: ctx.child_args.clone(),
             lock_dir: ctx.leases.real_dir().to_path_buf(),
             token: web_token(&state)?,
+            backup: ctx.backup.clone(),
         };
         let bound = crate::web::start(addr, w)?;
         println!("ltoarcd: web interface on http://{bound}/ (`ltoarc daemon url` prints the login link)");

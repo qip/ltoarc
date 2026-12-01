@@ -269,6 +269,36 @@ fn backup_verify_restore_scan() {
     assert!(v3.errors.is_empty(), "{:?}", v3.errors);
 }
 
+/// Bursts through a disk spool: what does not fit in memory while the drive stands goes to
+/// disk, comes back in order, and is gone afterwards. Each stop carries memory and spool.
+#[test]
+fn bursts_through_a_disk_spool() {
+    let _shared = shared();
+    let rig = Rig::new(256 << 20);
+    let src = rig.root.join("src");
+    for i in 0..6u64 {
+        write(&src.join(format!("f{i}.bin")), &noise(i, 9 << 20));
+    }
+    let before = snapshot(&src);
+    let (cat, vol) = rig.catalog("cat.db", true);
+    let mut drive = rig.drive();
+    let spool_root = rig.root.join("spool");
+    let mut o = opts(&src);
+    // 4 MiB of memory and 16 MiB of spool; the source is slower than the drive.
+    o.spool = Some(ltoarc_engine::spool::SpoolConfig { dir: spool_root.clone(), size: 16 << 20 });
+    o.read_limit = Some(60_000_000);
+    let rep = backup::backup(&cat, &mut *drive, &vol, &o, &mut NoProgress).unwrap();
+    assert_eq!(rep.status, "complete", "{:?}", rep.warnings);
+    // 54 MiB of data: after the first start, a stop only every 19 MiB or so.
+    let w = &rep.writer;
+    assert!((2..=6).contains(&w.bursts), "{} bursts, {} ran dry", w.bursts, w.underruns);
+    assert_eq!(fs::read_dir(&spool_root).unwrap().count(), 0, "the spool is cleared");
+    let dest = rig.root.join("restored");
+    let rr = restore_all(&cat, &mut *drive, &src, &dest, View::default());
+    assert!(rr.errors.is_empty(), "{:?}", rr.errors);
+    assert_eq!(snapshot(&dest), before);
+}
+
 #[test]
 fn early_warning_ends_session_cleanly() {
     let _shared = shared();
@@ -338,8 +368,10 @@ fn ring_buffer_prevents_shoe_shining() {
     let (pauses_unbuffered, _) = run(128 << 10);
     let (pauses_buffered, bursts) = run(16 << 20);
     eprintln!("tape start/stop cycles: {pauses_unbuffered} unbuffered; {pauses_buffered} with a 16 MiB ring ({bursts} bursts)");
-    assert!(pauses_unbuffered >= 8, "expected shoe-shining without a buffer, got {pauses_unbuffered} pauses");
-    assert!(pauses_buffered <= bursts + 1 && pauses_buffered * 4 <= pauses_unbuffered,
+    // (Bursts restart once a buffer is nearly full, so even two blocks' worth stops a little
+    // less often than it used to.)
+    assert!(pauses_unbuffered >= 6, "expected shoe-shining without a buffer, got {pauses_unbuffered} pauses");
+    assert!(pauses_buffered <= bursts + 1 && pauses_buffered * 3 <= pauses_unbuffered,
         "buffered run paused {pauses_buffered} times in {bursts} bursts vs {pauses_unbuffered} unbuffered");
 }
 
@@ -371,6 +403,43 @@ fn speed_rig(native_mbps: f64) -> Rig {
     world.changers().unwrap().remove(0).move_medium(ADDR_SLOT, ADDR_DRIVE).unwrap();
     let root = tmp.path().to_path_buf();
     Rig { _tmp: tmp, root, world }
+}
+
+/// The host needs memory back mid-session: with its memory limited the ring holds no more
+/// than the limit once the excess is written, keeps the drive writing (no deadlock between a
+/// waiting producer and a writer waiting for a fuller buffer), and takes its full size again
+/// once the limit is lifted.
+#[test]
+fn ring_memory_limit_takes_effect_mid_session() {
+    let _shared = shared();
+    use ltoarc_engine::ringbuf::{Config, DriveSlot, Ring};
+    let rig = speed_rig(200.0);
+    let mut drive = rig.drive();
+    const MIB: u64 = 1 << 20;
+    let ring = Ring::new(Config { capacity: 64 * MIB, high: 60 * MIB, pace: None, hint: None, drive_rate: None });
+    let shared = std::sync::Mutex::new(DriveSlot::new(&mut *drive));
+    let stats = std::thread::scope(|s| {
+        let w = s.spawn(|| ring.write_to(&shared));
+        for _ in 0..48 {
+            ring.push(vec![1u8; MIB as usize]).unwrap();
+        }
+        ring.limit_memory(Some(8 * MIB));
+        assert_eq!(ring.memory().1, 8 * MIB);
+        let mut most = 0;
+        for _ in 0..96 {
+            ring.push(vec![2u8; MIB as usize]).unwrap();
+            most = most.max(ring.memory().0);
+        }
+        assert!(most <= 8 * MIB, "held {most} bytes under an 8 MiB limit");
+        ring.limit_memory(None);
+        assert_eq!(ring.memory().1, 64 * MIB);
+        for _ in 0..32 {
+            ring.push(vec![3u8; MIB as usize]).unwrap();
+        }
+        ring.close();
+        w.join().unwrap().unwrap()
+    });
+    assert_eq!(stats.bytes, 176 * MIB);
 }
 
 /// A source slower than the drive but above its floor: bursts stop the tape after each one;
@@ -1026,12 +1095,23 @@ fn copy_matches_the_source_to_the_destination() {
     };
     let paced = run(2, "BB0001L5", Some(ltoarc_engine::ringbuf::Pace { floor: 30e6, max: 90e6, gap: None }));
     let burst = run(3, "BB0002L5", None);
-    let pauses = |c: &backup::copy::CopyReport| c.read.drive.expect("the sim reports motion").pauses;
+    // Stops show as the drive's thrashing: time stopping and backhitching.
+    let pauses = |c: &backup::copy::CopyReport| c.read.drive.expect("the sim reports motion").thrash_secs.expect("the sim reports thrashing");
+    for (name, c) in [("paced", &paced), ("bursts", &burst)] {
+        eprintln!("{name}: source {}", c.read.describe());
+        for l in c.read.pace_lines() {
+            eprintln!("    {l}");
+        }
+        eprintln!("{name}: dest {:?}, {} underrun(s)", c.writer.matched.describe(), c.writer.underruns);
+        for p in &c.writer.pace_log {
+            eprintln!("    +{:.1} s {p}", p.secs);
+        }
+    }
     let matched = paced.read.matched.average().expect("the source was paced");
     assert!((30e6..=60e6).contains(&matched), "source matched at {:.1} MB/s", matched / 1e6);
     assert!(burst.read.matched.average().is_none());
-    assert_eq!(pauses(&paced), 0, "paced: {}", paced.read.describe());
-    assert!(pauses(&burst) > 0, "bursts: {}", burst.read.describe());
+    assert_eq!(pauses(&paced), 0.0, "paced: {}", paced.read.describe());
+    assert!(pauses(&burst) > 0.0, "bursts: {}", burst.read.describe());
     eprintln!("paced:  {}\nbursts: {}", paced.read.describe(), burst.read.describe());
 }
 
@@ -1565,10 +1645,14 @@ fn motion_rig_gap(native_mbps: f64, buffer_mib: u64, capacity: u64, gap: Option<
     Rig { _tmp: tmp, root, world }
 }
 
+/// What a scripted source has queued when it is let go after waiting on a full buffer (the
+/// backup pipeline's queues, at the simulated drive's scale).
+const SCRIPT_BACKLOG: f64 = (24 << 20) as f64;
+
 /// Write `secs` seconds of a source whose rate (bytes/s) at time t is `rate(t)` through a
-/// paced ring buffer to a simulated drive; the drive's own counters for the run:
-/// (cycles, pauses, speed changes, writer stats).
-fn paced_run(rate: &(dyn Fn(f64) -> f64 + Sync), secs: f64, ring_mib: u64) -> (u64, u64, u64, ltoarc_engine::ringbuf::WriterStats) {
+/// paced ring buffer to a simulated drive; the drive's own counters for the run: (cycles,
+/// seconds thrashing, i.e. stopping and backhitching, speed changes, writer stats).
+fn paced_run(rate: &(dyn Fn(f64) -> f64 + Sync), secs: f64, ring_mib: u64) -> (u64, f64, u64, ltoarc_engine::ringbuf::WriterStats) {
     let pace = ltoarc_engine::ringbuf::Pace { floor: 10e6, max: 30e6, gap: None };
     paced_run_on(motion_rig(30.0, 64, 8 << 30), pace, rate, secs, ring_mib)
 }
@@ -1579,11 +1663,11 @@ fn paced_run_on(
     rate: &(dyn Fn(f64) -> f64 + Sync),
     secs: f64,
     ring_mib: u64,
-) -> (u64, u64, u64, ltoarc_engine::ringbuf::WriterStats) {
+) -> (u64, f64, u64, ltoarc_engine::ringbuf::WriterStats) {
     use ltoarc_engine::ringbuf::{Config, DriveSlot, Ring};
     let mut drive = rig.drive();
     let before = ltoarc_engine::backup::drive_perf(&mut *drive).unwrap().write;
-    let ring = Ring::new(Config { capacity: ring_mib << 20, high: ring_mib << 19, pace: Some(pace) });
+    let ring = Ring::new(Config { capacity: ring_mib << 20, high: ring_mib << 19, pace: Some(pace), hint: None, drive_rate: None });
     let shared = std::sync::Mutex::new(DriveSlot::new(&mut *drive));
     let stats = std::thread::scope(|s| {
         let w = s.spawn(|| ring.write_to(&shared));
@@ -1591,14 +1675,20 @@ fn paced_run_on(
         let mut sent = 0f64;
         let mut t = 0f64;
         while t < secs {
-            // Keep the cumulative bytes on the scripted curve.
+            // Keep the cumulative bytes on the scripted curve while the ring takes them.
             sent += rate(t) * 0.01;
             while (sent as u64) >= 1 << 20 {
                 ring.push(vec![0u8; 1 << 20]).unwrap();
                 sent -= (1 << 20) as f64;
             }
             t += 0.01;
-            if let Some(d) = Duration::from_secs_f64(t).checked_sub(start.elapsed()) {
+            let real = start.elapsed().as_secs_f64();
+            if real > t + 0.05 {
+                // It waited on a full buffer: a real source does not owe what it could have
+                // read meanwhile, only what its queues hold.
+                sent += (rate(t) * (real - t)).min(SCRIPT_BACKLOG);
+                t = real;
+            } else if let Some(d) = Duration::from_secs_f64(t).checked_sub(start.elapsed()) {
                 std::thread::sleep(d);
             }
         }
@@ -1607,7 +1697,8 @@ fn paced_run_on(
     });
     drop(shared);
     let after = ltoarc_engine::backup::drive_perf(&mut *drive).unwrap().write;
-    (after.cycles - before.cycles, after.pauses - before.pauses, after.speed_changes - before.speed_changes, stats)
+    let m = ltoarc_engine::backup::Motion::between(&before, &after);
+    (m.cycles, m.thrash_secs.unwrap_or(0.0), m.speed_changes, stats)
 }
 
 /// A rate (bytes/s) by time (s) for the pacing experiments.
@@ -1630,11 +1721,72 @@ fn pacing_experiment() {
         let (secs, ring) = if i == 4 { (120.0, 128) } else { (60.0, 512) };
         let (cycles, pauses, changes, w) = paced_run(&**f, secs, ring);
         eprintln!(
-            "{name}: drive {cycles} cycle(s), {pauses} pause(s), {changes} speed change(s); buffer ran dry {} time(s); {}",
+            "{name}: drive {cycles} cycle(s), {pauses:.1} s thrashing, {changes} speed change(s); buffer ran dry {} time(s); {}",
             w.underruns,
             w.matched.describe().unwrap_or_default()
         );
+        for c in &w.pace_log {
+            eprintln!("    +{:.0} s {c}", c.secs);
+        }
     }
+}
+
+/// The drive of the field log, at a tenth of its speed: matches up to 15.5 MB/s and from 28,
+/// tops out at 30; the simulated drive's slowest speed is a third of its top. Its pacing range
+/// as `calibrate --sweep` would configure it.
+fn gap_pace() -> ltoarc_engine::ringbuf::Pace {
+    ltoarc_engine::ringbuf::Pace { floor: 10e6, max: 30e6, gap: Some((15.5e6, 28e6)) }
+}
+
+fn gap_run(rate: &(dyn Fn(f64) -> f64 + Sync), secs: f64, ring_mib: u64) -> (u64, f64, u64, ltoarc_engine::ringbuf::WriterStats) {
+    paced_run_on(motion_rig_gap(30.0, 16, 8 << 30, Some((16.5, 28.0))), gap_pace(), rate, secs, ring_mib)
+}
+
+/// Pacing against sources like the field log's, on a drive with a gap (run with --ignored
+/// --nocapture; about 10 minutes).
+#[test]
+#[ignore]
+fn pacing_experiment_gap() {
+    let _alone = alone();
+    let cases: [(&str, Schedule); 4] = [
+        ("small files at 20 MB/s (in the gap) for 40 s, then 55 MB/s with 2 s dips", Box::new(|t: f64| if t < 40.0 { 20e6 } else if t % 20.0 < 2.0 { 3e6 } else { 55e6 })),
+        ("55 MB/s, a 30 s dip to 9 MB/s at 40 s", Box::new(|t: f64| if (40.0..70.0).contains(&t) { 9e6 } else { 55e6 })),
+        ("swinging 28/7 MB/s (3 s / 5 s)", Box::new(|t: f64| if t % 8.0 < 3.0 { 28e6 } else { 7e6 })),
+        ("steady 20 MB/s (in the gap)", Box::new(|_| 20e6)),
+    ];
+    for (name, f) in cases.iter() {
+        let (cycles, pauses, changes, w) = gap_run(&**f, 150.0, 768);
+        eprintln!(
+            "{name}: {:.1} MB/s overall; drive {cycles} cycle(s), {pauses:.1} s thrashing, {changes} speed change(s); buffer ran dry {} time(s); {}",
+            w.bytes as f64 / 150.0 / 1e6,
+            w.underruns,
+            w.matched.describe().unwrap_or_default()
+        );
+        for c in &w.pace_log {
+            eprintln!("    +{:.0} s {c}", c.secs);
+        }
+    }
+}
+
+/// The field log's case: a source in the drive's gap, then faster than the gap. Measured
+/// running free as it refills the buffer, it gets the drive's full speed within about a
+/// minute, without a pause (run with --ignored; about 100 s).
+#[test]
+#[ignore]
+fn paced_backup_crosses_the_gap_once_the_source_can() {
+    let _alone = alone();
+    // The first burst starts at about 33 s, in the gap; the source speeds up at 60 s.
+    let source = |t: f64| if t < 60.0 { 22e6 } else { 55e6 };
+    let (_, pauses, _, w) = gap_run(&source, 100.0, 768);
+    let log: Vec<String> = w.pace_log.iter().map(|c| format!("+{:.0} s {c}", c.secs)).collect();
+    eprintln!("{}\n  {}", w.matched.describe().unwrap_or_default(), log.join("\n  "));
+    let up = w.pace_log.iter().find(|c| c.to >= 28e6).unwrap_or_else(|| panic!("never up to full speed: {log:?}"));
+    // Seconds from the first burst (at about 33 s): not before the source sped up, and within
+    // about half a minute of it.
+    assert!((25.0..=60.0).contains(&up.secs), "{log:?}");
+    // At most one stop (2 s of backhitching in the simulator).
+    assert!(pauses <= 2.0, "{pauses:.1} s thrashing: {log:?}");
+    assert_eq!(w.underruns, 0, "{log:?}");
 }
 
 /// Read `secs` seconds of tape for a consumer whose rate (bytes/s) at time t is `rate(t)`
@@ -1671,7 +1823,12 @@ fn paced_read_run(rate: &(dyn Fn(f64) -> f64 + Sync), secs: f64, buffer_mib: u64
                 owed -= (1 << 20) as f64;
             }
             t += 0.01;
-            if let Some(d) = Duration::from_secs_f64(t).checked_sub(start.elapsed()) {
+            let real = start.elapsed().as_secs_f64();
+            if real > t + 0.05 {
+                // It waited on an empty buffer: it does not catch up on the time lost.
+                owed = owed.min((1 << 20) as f64);
+                t = real;
+            } else if let Some(d) = Duration::from_secs_f64(t).checked_sub(start.elapsed()) {
                 std::thread::sleep(d);
             }
         }
@@ -1682,21 +1839,25 @@ fn paced_read_run(rate: &(dyn Fn(f64) -> f64 + Sync), secs: f64, buffer_mib: u64
     ((after.cycles - before.cycles).saturating_sub(stats.locates), after.speed_changes - before.speed_changes, stats)
 }
 
-/// Read pacing against consumers that vary (run with --ignored --nocapture; about 4 minutes).
+/// Read pacing against consumers that vary (run with --ignored --nocapture; about 5 minutes).
 #[test]
 #[ignore]
 fn read_pacing_experiment() {
     let _alone = alone();
-    let cases: [(&str, Schedule); 4] = [
+    let cases: [(&str, Schedule); 5] = [
         ("consumer alternating 30/12 MB/s every 4 s", Box::new(|t: f64| if (t / 4.0) as u64 % 2 == 0 { 30e6 } else { 12e6 })),
         ("consumer 25 MB/s, then 15 MB/s after 30 s", Box::new(|t: f64| if t < 30.0 { 25e6 } else { 15e6 })),
         ("consumer steady 20 MB/s", Box::new(|_| 20e6)),
         ("consumer 8 MB/s, below the 10 MB/s floor", Box::new(|_| 8e6)),
+        ("consumer 40 MB/s, 6 MB/s for 20 s at 20 s", Box::new(|t: f64| if (20.0..40.0).contains(&t) { 6e6 } else { 40e6 })),
     ];
     for (i, (name, f)) in cases.iter().enumerate() {
         let (secs, buf) = if i == 3 { (90.0, 128) } else { (60.0, 512) };
         let (stops, changes, st) = paced_read_run(&**f, secs, buf);
         eprintln!("{name}: drive {stops} stop(s), {changes} speed change(s); read-ahead full {} time(s); {}", st.pauses, st.matched.describe().unwrap_or_else(|| "full speed".into()));
+        for l in st.pace_lines() {
+            eprintln!("    {l}");
+        }
     }
 }
 
@@ -1718,11 +1879,12 @@ fn pacing_keeps_out_of_the_drive_gap() {
     let (_, unaware, _, w1) = run(false);
     let (_, aware, _, w2) = run(true);
     eprintln!(
-        "source at 20 MB/s, drive gap 16.5-28: {unaware} pause(s) paced at {}; {aware} pause(s) paced at {}",
+        "source at 20 MB/s, drive gap 16.5-28: {unaware:.1} s thrashing paced at {}; {aware:.1} s paced at {}",
         w1.matched.describe().unwrap_or_default(),
         w2.matched.describe().unwrap_or_default()
     );
-    assert!(aware <= 1, "paced around the gap, the drive paused {aware} times");
-    assert!(unaware >= aware + 3, "paced in the gap, the drive paused only {unaware} times");
+    // A stop costs the simulated drive 2 s of backhitching: at most one, against several.
+    assert!(aware <= 2.0, "paced around the gap, the drive thrashed {aware:.1} s");
+    assert!(unaware >= aware + 6.0, "paced in the gap, the drive thrashed only {unaware:.1} s");
     assert!((w2.matched.average().unwrap() - 15.5e6).abs() < 0.5e6);
 }

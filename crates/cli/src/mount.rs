@@ -310,7 +310,7 @@ fn fetch(ctx: &Ctx, f: &Fetcher, barcode: &str, wanted: &[(i64, Piece)], read_bu
     let v = ctx.volume(barcode)?;
     let pace = crate::archive::read_pace(ctx, &d, &v, false)?;
     let mut given_up = false;
-    let r = restore::read_volume(&mut *drive, barcode, &pieces, read_buffer, pace, &deks, &mut errors, &mut |p, _, data| {
+    let r = restore::read_volume(&mut *drive, barcode, v.uuid.as_deref(), &pieces, read_buffer, pace, &deks, &mut errors, &mut |p, _, data| {
         if !f.insert(p.chunk.id, data.to_vec()) {
             given_up = true;
             anyhow::bail!("readers stopped");
@@ -339,5 +339,8 @@ fn fetch(ctx: &Ctx, f: &Fetcher, barcode: &str, wanted: &[(i64, Piece)], read_bu
     }
     let stats = r?;
     eprintln!("read {barcode}: {}", stats.describe());
+    for l in stats.pace_lines() {
+        eprintln!("  {l}");
+    }
     Ok(())
 }

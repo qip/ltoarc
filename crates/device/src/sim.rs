@@ -230,6 +230,10 @@ struct Motion {
     /// Tape speed changes while streaming ([write, read]) and when the last one was.
     #[serde(default)]
     speed_changes: [u64; 2],
+    /// Times the host was held off ([write: buffer full, read: buffer empty]), as IBM LP 37h
+    /// counts "pauses": flow control, not a stop.
+    #[serde(default)]
+    holdoffs: [u64; 2],
     #[serde(default)]
     speed_set: [f64; 2],
 }
@@ -290,7 +294,6 @@ impl Motion {
         }
     }
 
-    /// (cycles, pauses, streaming ms, paused ms) for LP 37h.
     /// Change to `want` if it differs and the drive has settled since its last change.
     fn set_speed(&mut self, mode: usize, current: f64, want: f64, t: f64) -> f64 {
         if (want - current).abs() > 1.0 && t - self.speed_set[mode] >= SPEED_SETTLE {
@@ -302,10 +305,11 @@ impl Motion {
         }
     }
 
-    fn page(&self, mode: usize) -> (u64, u64, u64, u64) {
-        let (cycles, pauses) = if mode == 0 { (self.write_cycles, self.write_pauses) } else { (self.read_cycles, self.read_pauses) };
-        let paused = self.thrash_secs[mode];
-        (cycles, pauses, ((self.mode_secs[mode] - paused).max(0.0) * 1e3) as u64, (paused * 1e3) as u64)
+    /// (cycles, ms in the mode, share of it lost to stopping and backhitching) for LP 37h.
+    fn page(&self, mode: usize) -> (u64, u64, f64) {
+        let cycles = if mode == 0 { self.write_cycles } else { self.read_cycles };
+        let secs = self.mode_secs[mode];
+        (cycles, (secs * 1e3) as u64, if secs > 0.0 { (self.thrash_secs[mode] / secs).min(1.0) } else { 0.0 })
     }
 }
 
@@ -346,6 +350,10 @@ impl DriveState {
                     m.level -= drained;
                 }
             }
+        }
+        if m.level + len as f64 > cap {
+            // A real drive would make the host wait here.
+            m.holdoffs[0] += 1;
         }
         m.level = (m.level + len as f64).min(cap);
         let host = if m.host_rate > 0.0 { m.host_rate } else { vmax };
@@ -389,6 +397,10 @@ impl DriveState {
                     m.account(1, 0, 0.0, true);
                 }
             }
+        }
+        if m.r_level < len as f64 {
+            // A real drive would make the host wait for the data.
+            m.holdoffs[1] += 1;
         }
         m.r_level = (m.r_level - len as f64).max(0.0);
         if !m.r_streaming && m.r_level <= cap / 2.0 {
@@ -837,7 +849,35 @@ impl SimWorld {
         })
     }
 
-    /// (write cycles, write pauses) of a drive's motion model since the current load.
+    /// Swap the drives in bays `a` and `b` (0-based) of library `library_serial`, as when they
+    /// are moved by hand: each takes its cartridge, if it holds one, along.
+    pub fn swap_bays(&self, library_serial: &str, a: usize, b: usize) -> Result<()> {
+        self.with(|st, _| {
+            let lib = st.libraries.iter_mut().find(|l| l.serial == library_serial).ok_or_else(|| sim_err("no such library"))?;
+            if a.max(b) >= lib.bays.len() {
+                return Err(sim_err("no such bay"));
+            }
+            lib.bays.swap(a, b);
+            Ok(())
+        })
+    }
+
+    /// Give a drive another serial, as a library may report a drive it cannot reach the
+    /// host through under another serial after drives change bays.
+    pub fn reserial_drive(&self, serial: &str, new: &str) -> Result<()> {
+        self.with(|st, _| {
+            drive_state(st, serial)?.serial = new.to_string();
+            for lib in &mut st.libraries {
+                for bay in lib.bays.iter_mut().flatten().filter(|b| b.as_str() == serial) {
+                    *bay = new.to_string();
+                }
+            }
+            Ok(())
+        })
+    }
+
+    /// (write cycles, write stops) of a drive's motion model since the current load: a stop is
+    /// its buffer running dry while streaming, each costing a backhitch.
     pub fn motion(&self, drive_serial: &str) -> Result<(u64, u64)> {
         self.with_lazy(|st, _| {
             let d = drive_state(st, drive_serial)?;
@@ -1090,9 +1130,10 @@ impl TapeDrive for SimDrive {
             let rw = |g: Generation| drive_access(d.generation, g) == Access::ReadWrite;
             Ok(match t.density {
                 Some(code) => vec![descriptor(code, Generation::from_density(code).is_some_and(rw), true)],
-                None if t.type_m_eligible() && d.generation == Generation::Lto8 => {
-                    let m = d.preferred_l7 == dens::LTO7_M8;
-                    vec![descriptor(dens::LTO7, true, !m), descriptor(dens::LTO7_M8, true, m)]
+                // As IBM LTO-8 drives may (SCSI Reference 5.2.26.1.1, case a.B): an eligible
+                // cartridge is offered M8 only while M8 is the preferred density.
+                None if t.type_m_eligible() && d.generation == Generation::Lto8 && d.preferred_l7 == dens::LTO7_M8 => {
+                    vec![descriptor(dens::LTO7, true, false), descriptor(dens::LTO7_M8, true, true)]
                 }
                 None => vec![descriptor(t.cartridge.density(), rw(t.cartridge), true)],
             })
@@ -1362,15 +1403,24 @@ impl TapeDrive for SimDrive {
                 }
                 PAGE_PERFORMANCE => {
                     let mut v = vec![u(0x0000, 1, 1)];
+                    // In IBM's terms (LTO SCSI Reference, Table 300): pauses (1001h) are the host
+                    // held off; time with the host held off (2020h) is none here, as the
+                    // simulator never makes it wait; Tape Thrashing (21A7h) is the share of the
+                    // time in the mode spent stopping and backhitching, in 1/65536 percent.
+                    let ratio = |x: f64| (x * 100.0 * 65536.0) as u64;
                     for (mode, base, phase) in [(0usize, 0x1000u16, 1u16), (1, 0x1200, 3)] {
-                        let (cycles, pauses, streaming, paused) = d.motion.page(mode);
+                        let (cycles, ms, thrash) = d.motion.page(mode);
                         v.extend([
                             u(base, cycles, 4),
-                            u(base + 1, pauses, 4),
-                            u(base + 0x10, streaming + paused, 6),
-                            u(0x2000 | phase << 4, streaming, 6),
-                            u(0x2000 | (phase + 1) << 4, paused, 6),
-                            u(0x20F1 | phase << 8, d.motion.speed_changes[mode], 4),
+                            u(base + 1, d.motion.holdoffs[mode], 4),
+                            u(base + 0x10, ms, 6),
+                            u(0x2000 | phase << 4, ms, 6),
+                            u(0x2000 | (phase + 1) << 4, 0, 6),
+                            u(0x2010 | phase << 8, 0, 4),
+                            u(0x20A7 | phase << 8, ratio(thrash), 4),
+                            u(0x20A8 | phase << 8, ratio(1.0 - thrash), 4),
+                            u(0x20F0 | phase << 8, d.motion.speed_changes[mode], 4),
+                            u(0x20F1 | phase << 8, 0, 4),
                         ]);
                     }
                     v.sort_by_key(|p| p.code);
@@ -1828,15 +1878,36 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let w = world(dir.path());
         let mut d = load(&w, "AA0002L7");
+        // A new LTO-7 in an LTO-8 drive is Type M eligible, but offered M8 only while M8 is
+        // the preferred density.
         let rd = d.report_density(true).unwrap();
-        assert_eq!(rd.len(), 2, "new LTO-7 in LTO-8 drive is Type M eligible");
+        assert_eq!(rd.len(), 1);
         assert!(rd[0].default && rd[0].primary == dens::LTO7);
         d.set_preferred_density(medium_type::LTO7_DATA, dens::LTO7_M8).unwrap();
+        let rd = d.report_density(true).unwrap();
+        assert_eq!(rd.iter().map(|r| (r.primary, r.default)).collect::<Vec<_>>(), [(dens::LTO7, false), (dens::LTO7_M8, true)]);
         d.format(PartitionLayout::Single).unwrap();
         let rd = d.report_density(true).unwrap();
         assert_eq!(rd.len(), 1);
         assert_eq!(rd[0].primary, dens::LTO7_M8);
         assert_eq!(d.media_info().unwrap().generation, Some(Generation::M8));
+    }
+
+    #[test]
+    fn m8_status_asks_with_m8_preferred_and_puts_the_preference_back() {
+        use crate::m8::{format_m8, m8_status, M8Status};
+        let dir = tempfile::tempdir().unwrap();
+        let w = world(dir.path());
+        let mut d = load(&w, "AA0002L7");
+        assert_eq!(m8_status(&mut d).unwrap(), M8Status::Eligible);
+        assert_eq!(d.preferred_density(medium_type::LTO7_DATA).unwrap(), 0, "preference put back");
+        assert_eq!(crate::m8::m8_preferred(&mut d).unwrap(), Some(false));
+        // Written as a plain LTO-7, it can never become M8.
+        d.write_block(b"x").unwrap();
+        assert!(matches!(m8_status(&mut d).unwrap(), M8Status::NotEligible(why) if why.contains("new enough")));
+        assert_eq!(d.preferred_density(medium_type::LTO7_DATA).unwrap(), 0);
+        assert!(format_m8(&mut d).is_err());
+        assert_eq!(d.media_info().unwrap().generation, Some(Generation::Lto7));
     }
 
     #[test]
@@ -1883,7 +1954,7 @@ mod tests {
     }
 
     #[test]
-    fn motion_model_counts_pauses_for_a_slow_writer() {
+    fn motion_model_counts_stops_for_a_slow_writer() {
         let dir = tempfile::tempdir().unwrap();
         let spec = WorldSpec {
             libraries: vec![LibrarySpec {
@@ -1909,16 +1980,19 @@ mod tests {
             d.write_block(&block).unwrap();
         }
         d.write_filemarks(1).unwrap();
-        let (_, fast_pauses) = w.motion("D8").unwrap();
+        let (_, fast_stops) = w.motion("D8").unwrap();
         // Slow: 256 KiB every 20 ms = 13 MB/s, well under the 33 MB/s floor.
         for _ in 0..40 {
             d.write_block(&block).unwrap();
             std::thread::sleep(Duration::from_millis(20));
         }
-        let (_, slow_pauses) = w.motion("D8").unwrap();
-        assert!(fast_pauses <= 1, "fast writer paused {fast_pauses} times");
-        assert!(slow_pauses > fast_pauses + 2, "slow writer paused only {slow_pauses} times");
+        let (_, slow_stops) = w.motion("D8").unwrap();
+        assert!(fast_stops <= 1, "fast writer stopped {fast_stops} times");
+        assert!(slow_stops > fast_stops + 2, "slow writer stopped only {slow_stops} times");
+        // Reported as IBM does: the stops as thrashing (time backhitching), the fast writer
+        // filling the 2 MiB buffer as the host held off.
         let page = d.log_page(PAGE_PERFORMANCE, 0x60).unwrap();
-        assert_eq!(page.u64(0x1001), Some(slow_pauses));
+        assert!(page.u64(0x21A7).unwrap() > 0 && page.u64(0x21A8).unwrap() < 100 << 16, "{page:?}");
+        assert!(page.u64(0x1001).unwrap() > 0, "{page:?}");
     }
 }
