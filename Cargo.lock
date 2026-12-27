@@ -610,7 +610,7 @@ checksum = "f9f8bd3e56ce4dfc153cf470fffbfa98c7620958b312ca5c3a4b8d5181fd13c6"
 
 [[package]]
 name = "ltoarc"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -633,7 +633,7 @@ dependencies = [
 
 [[package]]
 name = "ltoarc-catalog"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "libc",
  "rusqlite",
@@ -645,7 +645,7 @@ dependencies = [
 
 [[package]]
 name = "ltoarc-device"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "libc",
  "ltoarc-scsi",
@@ -657,7 +657,7 @@ dependencies = [
 
 [[package]]
 name = "ltoarc-engine"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "blake3",
@@ -683,7 +683,7 @@ dependencies = [
 
 [[package]]
 name = "ltoarc-format"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "ciborium",
  "crc32c",
@@ -696,7 +696,7 @@ dependencies = [
 
 [[package]]
 name = "ltoarc-fs"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "fuser",
@@ -708,7 +708,7 @@ dependencies = [
 
 [[package]]
 name = "ltoarc-scsi"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "libc",
  "serde",

@@ -6,7 +6,7 @@ scheduler and web interface.
 
 ![The ltoarc web interface: drives, archive totals, recent runs and sessions](docs/images/overview.png)
 
-> **Status:** Release v0.1.0. See [Status and limitations](#status-and-limitations).
+> **Status:** Release v0.2.0. See [Status and limitations](#status-and-limitations).
 
 ## Contents
 
@@ -149,9 +149,9 @@ Each release has a Linux x86_64 binary (glibc 2.35 or later: Ubuntu 22.04, Debia
 newer). Download `ltoarc-VERSION-x86_64-linux.tar.gz` and its `.sha256` from the release page,
 then:
 
-    sha256sum -c ltoarc-v0.1.0-x86_64-linux.tar.gz.sha256
-    tar xzf ltoarc-v0.1.0-x86_64-linux.tar.gz
-    sudo install -m 755 ltoarc-v0.1.0-x86_64-linux/ltoarc /usr/local/bin/
+    sha256sum -c ltoarc-v0.2.0-x86_64-linux.tar.gz.sha256
+    tar xzf ltoarc-v0.2.0-x86_64-linux.tar.gz
+    sudo install -m 755 ltoarc-v0.2.0-x86_64-linux/ltoarc /usr/local/bin/
     sudo ln -s ltoarc /usr/local/bin/ltoarcd
     sudo ln -s /usr/local/bin/ltoarc /usr/local/sbin/mount.ltoarc
 
@@ -163,6 +163,19 @@ then:
     sudo ln -s /usr/local/bin/ltoarc /usr/local/sbin/mount.ltoarc     # for mount -t ltoarc
 
 The same binary acts as `ltoarcd` and `mount.ltoarc` when called by those names.
+
+### Upgrading from 0.1.0
+
+- **Before:** wait until no backup runs, stop `ltoarcd`, and keep a copy of the catalog
+  (`cp -a ~/.local/share/ltoarc ~/ltoarc-0.1.0`).
+- **The catalog is converted** when it is first opened, about a minute per GB. 0.1.0 cannot use
+  it after that. Cartridges need nothing: the format on tape is the same.
+- **Offline mounts** fail to read files instead of returning zeros (`--zeros` for the old way).
+- **Scripts:** a run that finished with something missing exits with 3, not 0
+  ([Exit codes](#exit-codes)).
+- **Browsers** have to log in to the web interface again.
+- **Permissions:** files that exist stay as they are; close them with
+  `chmod -R go= ~/.local/share/ltoarc ~/.local/state/ltoarc`.
 
 ### Permissions
 

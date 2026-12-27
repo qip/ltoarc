@@ -14,10 +14,10 @@ crossbeam-channel = "0.5.17"
 globset = "0.4.19"
 hex = "0.4.3"
 libc = "0.2.191"
-ltoarc-catalog = { version = "0.1.0", path = "../catalog" }
-ltoarc-device = { version = "0.1.0", path = "../device" }
-ltoarc-format = { version = "0.1.0", path = "../format" }
-ltoarc-scsi = { version = "0.1.0", path = "../scsi" }
+ltoarc-catalog = { version = "0.2.0", path = "../catalog" }
+ltoarc-device = { version = "0.2.0", path = "../device" }
+ltoarc-format = { version = "0.2.0", path = "../format" }
+ltoarc-scsi = { version = "0.2.0", path = "../scsi" }
 md-5 = "0.11.0"
 ring = "0.17.14"
 serde = { version = "1.0.229", features = ["derive"] }
