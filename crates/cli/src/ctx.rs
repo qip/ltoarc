@@ -204,7 +204,7 @@ impl Ctx {
         let (Some(lib_id), Some(el)) = (v.library_id, v.element) else { return Ok("not in a library".into()) };
         let Some(lib) = self.cat.library_by_id(lib_id)? else { return Ok("unknown".into()) };
         let mut name = format!("{} {}", lib.name, lib.element_name(el));
-        if let Some(d) = self.cat.drives()?.into_iter().find(|d| d.library_id == Some(lib_id) && d.element == Some(el)) {
+        if let Some(d) = self.in_drive(v)? {
             name = format!("{} (drive {})", lib.name, d.name);
         }
         Ok(name)
@@ -218,6 +218,22 @@ impl Ctx {
         }
         let el = inv.element(v.element? as u16)?;
         (el.full && el.barcode.is_none()).then(|| el.clone())
+    }
+
+    /// The drive in whose bay the catalog last put cartridge `v` (no inventory is read).
+    pub fn in_drive(&self, v: &VolumeRow) -> Result<Option<DriveRow>> {
+        let (Some(lib), Some(el)) = (v.library_id, v.element) else { return Ok(None) };
+        Ok(self.cat.drives()?.into_iter().find(|d| d.library_id == Some(lib) && d.element == Some(el)))
+    }
+
+    /// Hold `lib`'s robot, then read its inventory. While the first value lives, no other
+    /// process moves a cartridge, so the inventory stays true and the catalog, read from here
+    /// on, agrees with it. Never wait for a drive with it: take the drive's lease first.
+    pub fn hold_changer(&self, lib: &LibraryRow) -> Result<(std::fs::File, Box<dyn Changer>, Inventory)> {
+        let arm = self.leases.changer(lib)?;
+        let mut changer = self.open_changer(lib)?;
+        let inv = self.inventory(lib, &mut *changer)?;
+        Ok((arm, changer, inv))
     }
 
     /// Read `lib`'s inventory, and bring the catalog's drive bays up to date with it.
@@ -265,10 +281,9 @@ impl Ctx {
 
     /// Find which drive (if any) holds a cartridge, according to the library inventory.
     pub fn drive_holding(&self, barcode: &str) -> Result<Option<(DriveRow, LibraryRow)>> {
-        let v = self.volume(barcode)?;
-        let Some(lib) = v.library_id.and_then(|id| self.cat.library_by_id(id).ok().flatten()) else { return Ok(None) };
-        let inv = self.read_inventory(&lib)?;
-        let Some(el) = self.find_element(&v, &inv) else { return Ok(None) };
+        let Some(lib) = self.volume(barcode)?.library_id.and_then(|id| self.cat.library_by_id(id).ok().flatten()) else { return Ok(None) };
+        let (_arm, _, inv) = self.hold_changer(&lib)?;
+        let Some(el) = self.find_element(&self.volume(barcode)?, &inv) else { return Ok(None) };
         if el.kind != ElementType::DataTransfer {
             return Ok(None);
         }
@@ -288,14 +303,12 @@ impl Ctx {
     }
 
     /// Pick a drive for a cartridge: the named one, or an attached drive in the same library
-    /// that can write (else, unless `write`, read) its generation, preferring a free one.
-    pub fn choose_drive(&self, lib: &LibraryRow, inv: &Inventory, v: &VolumeRow, named: Option<&str>, write: bool) -> Result<DriveRow> {
-        let access = |d: &DriveRow| -> Access {
-            match access(d, v) {
-                Access::ReadOnly if write => Access::None,
-                a => a,
-            }
-        };
+    /// that can do `what` with its generation, preferring a free one. It comes with its lease
+    /// taken, for which this may have waited a long time: look at the library again before
+    /// anything is moved. With `beside`, never a drive this process has already: it is using
+    /// that for something else.
+    pub fn choose_drive(&self, lib: &LibraryRow, inv: &Inventory, v: &VolumeRow, named: Option<&str>, what: Purpose, beside: bool) -> Result<DriveRow> {
+        let access = |d: &DriveRow| can(d, v, what);
         if let Some(name) = named {
             let d = self.drive(name)?;
             if d.library_id != Some(lib.id) {
@@ -304,9 +317,16 @@ impl Ctx {
             if d.state != "attached" {
                 bail!("drive {} is {}", d.name, d.state);
             }
-            if access(&d) == Access::None {
-                bail!("drive {} ({}) cannot {} {} media", d.name, opt(&d.generation), if write { "write" } else { "use" }, opt(&v.generation));
+            if beside && self.leases.holds(&d) {
+                bail!("drive {} is in use by this process", d.name);
             }
+            if access(&d) == Access::None {
+                if what == Purpose::AskM8 && !lto8(&d) {
+                    bail!("drive {} is not an LTO-8 drive: only those can make M8 cartridges", d.name);
+                }
+                bail!("drive {} ({}) cannot {} {} media", d.name, opt(&d.generation), if what == Purpose::Write { "write" } else { "use" }, opt(&v.generation));
+            }
+            self.lease(&d)?;
             return Ok(d);
         }
         let free = |d: &DriveRow| bay(d, inv).and_then(|e| inv.element(e)).is_some_and(|e| !e.full);
@@ -323,9 +343,16 @@ impl Ctx {
                 .filter(|d| d.library_id == Some(lib.id) && d.state != "attached" && access(d) != Access::None)
                 .map(|d| format!("{} ({})", d.name, d.state))
                 .collect();
+            if what == Purpose::AskM8 && elsewhere.is_empty() {
+                bail!("no attached LTO-8 drive in {} can take {}: only LTO-8 drives can make M8 cartridges", lib.name, v.barcode);
+            }
             let hint = if elsewhere.is_empty() { String::new() } else { format!("; {} could, but", elsewhere.join(", ")) };
             let tail = if elsewhere.is_empty() { "" } else { " is not reachable from this host" };
             bail!("no attached drive in {} can use {} media{hint}{tail}", lib.name, opt(&v.generation));
+        }
+        cands.retain(|d| !(beside && self.leases.holds(d)));
+        if cands.is_empty() {
+            bail!("the only attached drive in {} that can use {} is in use by this process", lib.name, v.barcode);
         }
         cands.retain(|d| bay(d, inv).is_some());
         if cands.is_empty() {
@@ -422,6 +449,28 @@ pub fn bay(d: &DriveRow, inv: &Inventory) -> Option<u16> {
         inv.of(ElementType::DataTransfer).find(|e| e.drive_serial.as_deref().is_some_and(|s| serial_matches(s, &d.serial))).map(|e| e.address)
     } else {
         d.element.and_then(|e| inv.element(e as u16)).filter(|e| e.kind == ElementType::DataTransfer).map(|e| e.address)
+    }
+}
+
+/// What a cartridge is loaded for, which decides the drives that will do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Purpose {
+    Read,
+    Write,
+    /// `tape m8-test`: only LTO-8 drives know.
+    AskM8,
+}
+
+fn lto8(d: &DriveRow) -> bool {
+    d.generation.as_deref() == Some(Generation::Lto8.name())
+}
+
+/// What drive `d` can do with cartridge `v` for `what`: to write, reading alone is no use.
+pub fn can(d: &DriveRow, v: &VolumeRow, what: Purpose) -> Access {
+    match access(d, v) {
+        Access::ReadOnly if what == Purpose::Write => Access::None,
+        _ if what == Purpose::AskM8 && !lto8(d) => Access::None,
+        a => a,
     }
 }
 

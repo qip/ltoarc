@@ -1,8 +1,8 @@
 //! FUSE view of the catalog.
 //!
 //! Offline mode needs no drive: names, sizes, owners, modes, times and xattrs come from the
-//! catalog; file reads return zeros (or EIO), so `find`, `ls`, `du` and `getfattr` work on
-//! the whole archive. Online mode serves file contents from tape through a [`Data`] source.
+//! catalog, so `find`, `ls`, `du` and `getfattr` work on the whole archive; reading a file
+//! fails with EIO (or returns zeros, if asked for). Online mode serves file contents from tape through a [`Data`] source.
 //! Inode numbers are catalog path ids (the root path is id 1, which is also FUSE's root
 //! inode).
 
@@ -26,8 +26,8 @@ const TTL: Duration = Duration::from_secs(60);
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Options {
     pub view: View,
-    /// Reads fail with EIO instead of returning zeros.
-    pub eio: bool,
+    /// Offline: reads return zeros instead of failing with EIO.
+    pub zeros: bool,
 }
 
 /// Directory listing: (inode, type, name).
@@ -89,8 +89,10 @@ impl ArchiveFs {
                 if o.kind == "hardlink" {
                     // Present a hard link with the attributes of the file it links to.
                     let target = o.target.clone().unwrap_or_default();
-                    if let Some(t) = cat.lookup_path(&target).ok().flatten().and_then(|t| cat.latest(t, self.opts.view).ok().flatten()) {
-                        o = ObjectRow { id: t.id, kind: "file".into(), size: t.size, extents: t.extents, ..o };
+                    match cat.lookup_path(&target).ok().flatten().and_then(|t| cat.latest(t, self.opts.view).ok().flatten()) {
+                        Some(t) => o = ObjectRow { id: t.id, kind: "file".into(), size: t.size, extents: t.extents, status: t.status, ..o },
+                        // The view has no version of it to take the data from.
+                        None => o.status = "lost".into(),
                     }
                 }
                 Some(Node::Object(Box::new(o)))
@@ -98,6 +100,13 @@ impl ArchiveFs {
             None if cat.has_visible_below(id, self.opts.view).ok()? => Some(Node::Implied),
             None => None,
         }
+    }
+
+    /// A file whose data the archive does not hold: its session is the view asked for. Reading
+    /// it must fail, not give an empty or short file. (Its size may be 0, which the kernel
+    /// reads without asking: opening it fails as well.)
+    fn no_data(&self, node: &Option<Node>) -> bool {
+        !self.opts.zeros && matches!(node, Some(Node::Object(o)) if o.not_held().is_some())
     }
 
     fn attr(&self, ino: u64, node: &Node) -> FileAttr {
@@ -247,6 +256,9 @@ impl Filesystem for ArchiveFs {
         if flags.0 & libc::O_ACCMODE != libc::O_RDONLY {
             return reply.error(Errno::EROFS);
         }
+        if self.data.is_some() && self.no_data(&self.node(&self.cat.lock().unwrap(), ino.0)) {
+            return reply.error(Errno::EIO);
+        }
         reply.opened(FileHandle(ino.0), FopenFlags::empty());
     }
 
@@ -263,7 +275,11 @@ impl Filesystem for ArchiveFs {
     ) {
         let (id, len) = {
             let cat = self.cat.lock().unwrap();
-            match self.node(&cat, ino.0) {
+            let node = self.node(&cat, ino.0);
+            if self.no_data(&node) {
+                return reply.error(Errno::EIO);
+            }
+            match node {
                 Some(Node::Object(o)) => (o.id, o.size as u64),
                 _ => (0, 0),
             }
@@ -274,7 +290,7 @@ impl Filesystem for ArchiveFs {
                 Ok(bytes) => reply.data(&bytes),
                 Err(e) => reply.error(Errno::from_i32(e)),
             },
-            _ if self.opts.eio => reply.error(Errno::EIO),
+            _ if len > 0 && !self.opts.zeros => reply.error(Errno::EIO),
             _ => {
                 let n = len.saturating_sub(offset).min(size as u64) as usize;
                 reply.data(&vec![0u8; n]);

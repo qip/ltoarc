@@ -213,6 +213,7 @@ impl<S: BlockSource> StreamReader<S> {
 
     /// Skip ahead to the next block where a record starts (after damage or mid-record start).
     pub fn resync(&mut self) -> Result<()> {
+        self.ended = false;
         loop {
             if !self.load_next()? {
                 return Ok(());

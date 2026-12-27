@@ -120,20 +120,25 @@ pub fn unwrap(keys: &[Key], w: &WrappedKey) -> Result<Key> {
 /// Seals the records of one session (or one catalog) with its data key.
 pub struct Sealer {
     key: LessSafeKey,
-    /// First 4 nonce bytes: 0 for the records a session is written with, the copy number for
-    /// a later copy sealed afresh (so no nonce repeats under the session's key).
-    prefix: u32,
-    counter: u64,
+    /// The next nonce, a 96-bit number that counts up: no two bodies sealed with one data key
+    /// may have the same.
+    next: u128,
 }
 
 impl Sealer {
+    /// For what a data key of its own is made for: a session as it is saved, or a catalog.
     pub fn new(dek: &Key) -> Sealer {
-        Sealer { key: dek.aead(), prefix: 0, counter: 0 }
+        Sealer { key: dek.aead(), next: 0 }
     }
 
-    /// For records of copy `copy` of a session sealed again from the source.
-    pub fn for_copy(dek: &Key, copy: u8) -> Sealer {
-        Sealer { key: dek.aead(), prefix: copy as u32, counter: 0 }
+    /// For a copy of a session whose records are sealed again, under the session's data key.
+    /// It starts anywhere: nothing remembers what an earlier attempt sealed, or a copy that is
+    /// gone, and a source file may have changed since.
+    pub fn again(dek: &Key) -> Sealer {
+        let mut start = [0u8; NONCE_LEN];
+        SystemRandom::new().fill(&mut start).expect("system random generator");
+        let next = start.iter().fold(0, |n, b| n << 8 | *b as u128);
+        Sealer { key: dek.aead(), next }
     }
 
     pub fn seal(&mut self, aad: &[u8], data: &[u8]) -> Vec<u8> {
@@ -143,9 +148,9 @@ impl Sealer {
     /// Seal the concatenation of `parts`.
     pub fn seal_parts(&mut self, aad: &[u8], parts: &[&[u8]]) -> Vec<u8> {
         let mut nonce = [0u8; NONCE_LEN];
-        nonce[..4].copy_from_slice(&self.prefix.to_be_bytes());
-        nonce[4..].copy_from_slice(&self.counter.to_be_bytes());
-        self.counter += 1;
+        nonce.copy_from_slice(&self.next.to_be_bytes()[16 - NONCE_LEN..]);
+        // (Past the last one it goes on at 0.)
+        self.next = (self.next + 1) % (1 << (8 * NONCE_LEN));
         seal_with(&self.key, nonce, aad, parts)
     }
 }
@@ -211,6 +216,15 @@ mod tests {
         assert_ne!(a, b, "nonces differ");
         assert_eq!(open(&dek, &record_aad(3), &a).unwrap(), b"chunk data");
         assert!(open(&dek, &record_aad(2), &a).is_err(), "type is authenticated");
+        // A session's nonces are a counter; those of a copy sealed again begin anywhere.
+        let nonce = |b: &[u8]| b[..NONCE_LEN].to_vec();
+        assert_eq!((nonce(&a), nonce(&b)), (vec![0; NONCE_LEN], [vec![0; NONCE_LEN - 1], vec![1]].concat()));
+        let (mut one, mut two) = (Sealer::again(&dek), Sealer::again(&dek));
+        let (c, d) = (one.seal(&record_aad(3), b"chunk data"), two.seal(&record_aad(3), b"chunk data"));
+        assert!(nonce(&c) != nonce(&d) && nonce(&c)[..8] != [0; 8], "{c:?} {d:?}");
+        assert_eq!(open(&dek, &record_aad(3), &c).unwrap(), b"chunk data");
+        one.next = (1 << 96) - 1;
+        assert_eq!((nonce(&one.seal(b"", b"")), nonce(&one.seal(b"", b""))), (vec![0xff; NONCE_LEN], vec![0; NONCE_LEN]));
         let mut bad = a.clone();
         bad[20] ^= 1;
         assert!(open(&dek, &record_aad(3), &bad).is_err());

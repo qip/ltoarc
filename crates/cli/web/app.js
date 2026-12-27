@@ -67,7 +67,7 @@ const stamp = t => h('span', { class: 'nowrap', title: ago(t) }, when(t));
 const rel = t => h('span', { class: 'nowrap', title: when(t) }, ago(t));
 
 const TONE = {
-  ok: 'ok', complete: 'ok', running: 'info', queued: 'info', partial: 'warn', failed: 'bad', expired: 'warn',
+  ok: 'ok', complete: 'ok', planned: 'info', running: 'info', queued: 'info', partial: 'warn', incomplete: 'warn', failed: 'bad', expired: 'warn',
   filling: 'accent', scratch: 'ok', full: '', new: '', blank: '', retiring: 'warn', retired: 'bad', foreign: '',
   cleaning: 'info', attached: 'ok', unattached: 'warn', offline: 'bad', busy: 'info', idle: '',
 };
@@ -1416,7 +1416,7 @@ const PROGRESS = /^\s*\d[\d,]* entries, \S+ \S+( of \S+ \S+ \(\d+%\))?, [\d.]+ M
 function logLine(line) {
   const t = line.trimStart();
   const cls = /^(error|HASH MISMATCH|ERROR)/.test(t) ? 'l-bad'
-    : /^(warning|WARNING|SHORT)/.test(t) ? 'l-warn'
+    : /^(warning|WARNING|SHORT|incomplete|could not read|MISSING)/.test(t) ? 'l-warn'
     : PROGRESS.test(line) ? 'l-prog'
     : /^(session|tape|drive|data|dest|source|matched|tapes|copy 2|entries|read|restored|verified)\b/.test(t) ? 'l-key' : null;
   return h('span', { class: cls }, `${line}\n`);
@@ -1461,8 +1461,9 @@ async function pRun([id]) {
     if (!running && r.summary) {
       progress.hidden = false;
       progress.textContent = r.summary;
-      progress.style.background = r.status === 'ok' ? 'var(--ok-soft)' : 'var(--bad-soft)';
-      progress.style.color = r.status === 'ok' ? 'var(--ok)' : 'var(--bad)';
+      const tone = TONE[r.status] || 'bad';
+      progress.style.background = `var(--${tone}-soft)`;
+      progress.style.color = `var(--${tone})`;
     }
   };
   drawHead();

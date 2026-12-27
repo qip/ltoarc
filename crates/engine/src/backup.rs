@@ -34,7 +34,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Context, Result};
 use crossbeam_channel::{bounded, Receiver, Sender};
-use ltoarc_catalog::{Catalog, ChunkRow, HashRow, ObjectRow, Placement, SessionRow, SessionVolume, VolumeRow, ROOT_PATH};
+use ltoarc_catalog::{Catalog, ChunkRow, HashRow, ObjectRow, Part, Placement, SessionRow, SessionVolume, VolumeRow, ROOT_PATH};
 use ltoarc_device::{Attribute, Position, TapeDrive};
 use ltoarc_format::record::{
     codec, encode_pack, flags, rtype, to_cbor, ChunkHeader, FileEnd, FileKind, FileMeta, PackMember, SameAs, SessionBegin,
@@ -97,6 +97,9 @@ pub struct Options {
     pub dedup: incr::Dedup,
     /// Continue the newest session of the job (or of these sources) that ended partial.
     pub resume: bool,
+    /// Cartridges the session may rewrite from the start (volume ids): what only they hold is
+    /// about to go, so files whose data it is are saved again, and nothing refers to it.
+    pub rewriting: Vec<i64>,
     /// Counters the caller shows progress from (bytes buffered and written to tape).
     pub meter: Option<std::sync::Arc<ringbuf::Meter>>,
     pub trust: incr::Trust,
@@ -158,6 +161,7 @@ impl Options {
             level: incr::Level::Full,
             dedup: incr::Dedup::Moves,
             resume: false,
+            rewriting: Vec::new(),
             meter: None,
             trust: incr::Trust::Trust,
             self_contained: false,
@@ -250,6 +254,15 @@ pub struct Report {
     pub mismatches: Vec<String>,
     /// Files that changed while being read.
     pub changed: Vec<String>,
+    /// Files, directories and streams that could not be read, or not to the end: what the
+    /// session lacks although it is complete. Not those deleted while it ran.
+    pub unread: Vec<PathBuf>,
+    /// Directories that are empty now, but had a filesystem mounted on them when they were last
+    /// saved: they are left as they were, and nothing in them counts as deleted.
+    pub unmounted: Vec<PathBuf>,
+    /// Files stored by reference to data that another process removed while the session ran:
+    /// the next one saves them again.
+    pub lost: Vec<PathBuf>,
     /// Writer statistics of the first drive, and of each drive.
     pub writer: WriterStats,
     pub writers: Vec<WriterStats>,
@@ -449,7 +462,7 @@ enum Known {
 fn lookup(opts: &Options, reader: Option<&Catalog>, probe: &Probe, size: u64, algo: &str, digest: &str) -> Option<incr::Candidate> {
     // Every copy this session writes must hold the data referred to.
     let on_all = |id: i64| match reader {
-        Some(r) => (0..opts.copies.max(1)).all(|i| r.placed(id, (opts.copy + i) as i64).unwrap_or(false)),
+        Some(r) => (0..opts.copies.max(1)).all(|i| r.placed(id, (opts.copy + i) as i64, &opts.rewriting).unwrap_or(false)),
         None => opts.copies <= 1,
     };
     if let Some(c) = probe.moves.iter().find(|c| c.matches(algo, digest) && on_all(c.data_object)) {
@@ -459,7 +472,7 @@ fn lookup(opts: &Options, reader: Option<&Catalog>, probe: &Probe, size: u64, al
         return None;
     }
     let r = reader?;
-    let (o, uuid) = r.find_content(algo, digest, size as i64, opts.copy as i64).ok()??;
+    let (o, uuid) = r.find_content(algo, digest, size as i64, opts.copy as i64, &opts.rewriting).ok()??;
     if !on_all(o.id) {
         return None;
     }
@@ -777,6 +790,18 @@ fn large_worker(
     }
 }
 
+/// The program a stream's command runs, as far as that can be told: what is kept of the
+/// command, which may hold a password, on tape and in the catalog. The first word of it that
+/// sets no variable.
+fn program(command: &str) -> &str {
+    let plain = |w: &str| !w.is_empty() && w.chars().all(|c| c.is_ascii_alphanumeric() || "._+-/".contains(c));
+    let variable = |w: &str| w.split_once('=').is_some_and(|(n, v)| plain(n) && !v.contains(['"', '\'', '\\', '`', '$', '(']));
+    match command.split_whitespace().find(|w| !variable(w)) {
+        Some(w) if plain(w) => w.rsplit('/').next().unwrap_or_default(),
+        _ => "sh",
+    }
+}
+
 /// Run a stream source and send its output as a large file: chunks as they come, the size
 /// known at the end. A command that fails leaves the file "unreadable" (what it wrote is
 /// kept, and the error is reported).
@@ -804,7 +829,7 @@ fn stream_source(opts: &Options, limit: Option<&RateLimit>, stop: &AtomicBool, p
         nlink: 1,
         rdev: 0,
         target: None,
-        xattrs: vec![(ByteBuf::from(b"user.ltoarc.stream".to_vec()), ByteBuf::from(src.command.as_bytes().to_vec()))],
+        xattrs: vec![(ByteBuf::from(b"user.ltoarc.stream".to_vec()), ByteBuf::from(program(&src.command).as_bytes().to_vec()))],
         extents: None,
         fingerprints: Default::default(),
         same_as: None,
@@ -819,7 +844,9 @@ fn stream_source(opts: &Options, limit: Option<&RateLimit>, stop: &AtomicBool, p
     {
         Ok(c) => c,
         Err(e) => {
-            let _ = units.send(Unit::Warn(format!("{}: cannot run `{}`: {e}", src.path.display(), src.command)));
+            let _ = units.send(Unit::Warn(format!("{}: cannot run its command: {e}", src.path.display())));
+            let p = Prepared { path: src.path.clone(), meta, size: 0, status: "unreadable", digests: Vec::new(), mismatches: Vec::new(), data_from: None };
+            let _ = units.send(Unit::Done(Box::new(p)));
             return;
         }
     };
@@ -897,11 +924,11 @@ fn stream_source(opts: &Options, limit: Option<&RateLimit>, stop: &AtomicBool, p
         Ok(st) => {
             status = "unreadable";
             let tail: String = stderr.lines().rev().take(3).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join(" | ");
-            let _ = units.send(Unit::Warn(format!("{}: `{}` failed ({st}): {tail}", src.path.display(), src.command)));
+            let _ = units.send(Unit::Warn(format!("{}: its command ({}) failed ({st}): {tail}", src.path.display(), program(&src.command))));
         }
         Err(e) => {
             status = "unreadable";
-            let _ = units.send(Unit::Warn(format!("{}: `{}`: {e}", src.path.display(), src.command)));
+            let _ = units.send(Unit::Warn(format!("{}: its command ({}): {e}", src.path.display(), program(&src.command))));
         }
     }
     let digests = if status == "ok" { algos.iter().zip(hashers).map(|((p, a), h)| (p.clone(), a.name().to_string(), h.finish())).collect() } else { Vec::new() };
@@ -1120,6 +1147,9 @@ struct Sequencer<'a, 'd> {
     truncated: bool,
     /// Writing another copy of an existing session: its catalog row stays as it is.
     copying: bool,
+    /// Copying: the number the catalog has the copy under, when another process made one of
+    /// the number on tape at the same time.
+    renumbered: Option<i64>,
     /// Seals record bodies with the session's data key when encrypting.
     sealer: Option<Sealer>,
     dir_ids: HashMap<PathBuf, i64>,
@@ -1305,9 +1335,6 @@ impl Sequencer<'_, '_> {
     /// appended): write out the ring, end the file, commit the catalog, append the volume
     /// catalog, and mark the cartridge clean in cartridge memory.
     fn end_volume(&mut self, l: usize, status: &str, full: bool) -> Result<()> {
-        if !self.cat.in_transaction() {
-            self.cat.begin()?;
-        }
         let lane = &mut self.lanes[l];
         lane.w.finish();
         while let Some(b) = lane.w.take_block() {
@@ -1327,6 +1354,12 @@ impl Sequencer<'_, '_> {
             *self.report.drive_write_cycles.get_or_insert(0) += m.cycles;
             self.lanes[l].motion.get_or_insert_with(Motion::default).merge(&m);
         }
+        // The rows staged since the last cartridge go into the catalog with this part, in one
+        // short transaction. Files the lanes are in the middle of stay marked as incomplete.
+        let open: Vec<i64> = self.lanes.iter().filter_map(|l| l.open.as_ref().map(|o| o.oid)).collect();
+        let part = Part { session_id: self.session_id, volume_id: volume.id, copy: self.recorded_copy(l), seq: seqno as i64 };
+        let merged = self.cat.merge(&part, &open)?;
+        self.session_id = self.cat.real_session(self.session_id);
         if !self.copying {
             self.cat.update_session(&SessionRow {
                 id: self.session_id,
@@ -1340,7 +1373,7 @@ impl Sequencer<'_, '_> {
         }
         let mut sv = SessionVolume {
             session_id: self.session_id,
-            copy: self.lanes[l].copy as i64,
+            copy: merged.copy,
             seq: seqno as i64,
             volume_id: volume.id,
             partition: 0,
@@ -1351,6 +1384,14 @@ impl Sequencer<'_, '_> {
         };
         self.cat.add_session_volume(&sv)?;
         self.cat.commit()?;
+        if merged.copy != part.copy {
+            self.warn(format!("{}: recorded as copy {}: the session has got another copy {} meanwhile", volume.barcode, merged.copy, part.copy));
+            self.renumbered = Some(merged.copy);
+        }
+        for path in &merged.lost {
+            self.report.lost.push(meta::os(path).to_path_buf());
+            self.warn(format!("{}: the session holding its data was removed meanwhile; the next session saves it again", String::from_utf8_lossy(path)));
+        }
         let mut used = VolumeUse { copy: self.lanes[l].copy, lane: l, barcode: volume.barcode.clone(), volume_id: volume.id, start_object: start, end_object, ..Default::default() };
         // The volume catalog needs the committed rows.
         match write_volume_catalog(self.cat, drive, &volume, &label, self.sid64, end_object + 1, self.opts.encrypt.as_ref()) {
@@ -1447,7 +1488,6 @@ impl Sequencer<'_, '_> {
             self.lanes[l].pace = next.pace;
             next.volume
         };
-        self.cat.begin()?;
         self.start_volume(l, next)
     }
 
@@ -1526,11 +1566,16 @@ impl Sequencer<'_, '_> {
         Ok(())
     }
 
+    /// The copy that lane `l`'s cartridges are recorded as.
+    fn recorded_copy(&self, l: usize) -> i64 {
+        self.renumbered.unwrap_or(self.lanes[l].copy as i64)
+    }
+
     fn placement(&self, l: usize, chunk_id: i64, pos: RecordPos) -> Placement {
         let lane = &self.lanes[l];
         Placement {
             chunk_id,
-            copy: lane.copy as i64,
+            copy: self.recorded_copy(l),
             volume_id: lane.volume.id,
             partition: 0,
             block: (lane.start + pos.block_seq) as i64,
@@ -1639,6 +1684,9 @@ impl Sequencer<'_, '_> {
         }
         if p.status == "changed" {
             self.report.changed.push(p.path.display().to_string());
+        }
+        if p.status == "unreadable" && !meta::deleted(&p.path, p.meta.dev) {
+            self.report.unread.push(p.path.clone());
         }
         self.report.mismatches.extend(p.mismatches.iter().cloned());
         let xattrs = if p.status == "ok" { self.written_xattrs(slot, p) } else { Vec::new() };
@@ -1916,6 +1964,8 @@ struct WalkCounts {
     unchanged: u64,
     settling: u64,
     changed_archived: Vec<String>,
+    unread: Vec<PathBuf>,
+    unmounted: Vec<PathBuf>,
 }
 
 struct WalkDone<'a>(&'a AtomicBool);
@@ -2281,10 +2331,17 @@ pub fn backup_copies(
         .map(|s| std::fs::canonicalize(s).with_context(|| format!("source {}", s.display())))
         .collect::<Result<_>>()?;
     let mut walker = Walker::new(&opts.walk)?;
+    if let Some(r) = cat.reader()? {
+        let host = hostname();
+        walker.was_mounted = Some(Box::new(move |path, md| {
+            let archived = opts.archived(path);
+            r.was_mounted(archived.as_os_str().as_bytes(), opts.job.as_deref(), &host, md.dev() as i64, md.ino() as i64).unwrap_or(false)
+        }));
+    }
     let archived_sources: Vec<PathBuf> = sources.iter().map(|s| opts.archived(s)).collect();
     // What the session compares against (empty for a full session); a resumed session
     // builds on the partial one it continues.
-    let (mut prev, level) = incr::previous_for(cat, opts.job.as_deref(), opts.level, opts.resume, &archived_sources)?;
+    let (mut prev, level) = incr::previous_for(cat, opts.job.as_deref(), opts.level, opts.resume, &archived_sources, &opts.rewriting)?;
     let parent = prev.base.clone();
     let session_uuid = Uuid::new_v4();
     let sid64 = session_id64(&session_uuid);
@@ -2326,7 +2383,9 @@ pub fn backup_copies(
     let pending = AtomicU64::new(0);
     let walk_done = AtomicBool::new(false);
     let stop = AtomicBool::new(false);
-    cat.begin()?;
+    // The session's rows wait in a file of their own while its cartridges are written, so other
+    // processes can use the catalog meanwhile.
+    let staging = cat.stage()?;
     let result = (|| -> Result<(Report, Vec<WriteBack>, Vec<WriterStats>)> {
         let session_id = cat.create_session(&SessionRow {
             uuid: session_uuid.to_string(),
@@ -2395,6 +2454,7 @@ pub fn backup_copies(
             full: false,
             truncated: false,
             copying: false,
+            renumbered: None,
             sealer: dek.as_ref().map(Sealer::new),
             dir_ids: HashMap::new(),
             writeback: Vec::new(),
@@ -2533,7 +2593,12 @@ pub fn backup_copies(
                             m.path = bytes(&apath);
                             Ok(walk_units.send(Unit::Meta(Box::new(m))).is_ok())
                         }
-                        Err(e) => Ok(walk_units.send(Unit::Warn(format!("{}: {e}", path.display()))).is_ok()),
+                        Err(e) => {
+                            if !meta::deleted(path, md.dev()) {
+                                counts.unread.push(path.to_path_buf());
+                            }
+                            Ok(walk_units.send(Unit::Warn(format!("{}: {e}", path.display()))).is_ok())
+                        }
                     }
                 })?;
                 // Paths gone since the session this one builds on (not those below a
@@ -2548,6 +2613,8 @@ pub fn backup_copies(
                         }
                     }
                 }
+                counts.unread.append(&mut walker.unread);
+                counts.unmounted.append(&mut walker.unmounted);
                 Ok((std::mem::take(&mut walker.warnings), counts))
             });
             (seq.meta_rx, seq.large_rx) = (meta_rx.clone(), large_u_rx.clone());
@@ -2574,6 +2641,8 @@ pub fn backup_copies(
                 seq.report.unchanged = counts.unchanged;
                 seq.report.settling = counts.settling;
                 seq.report.changed_archived = counts.changed_archived;
+                seq.report.unread.extend(counts.unread);
+                seq.report.unmounted = counts.unmounted;
                 Ok(())
             });
             let run = run.and_then(|_| {
@@ -2667,16 +2736,11 @@ pub fn backup_copies(
         }
         Ok((std::mem::take(&mut seq.report), wb, wstats))
     })();
-    let (mut report, writeback, wstats) = match result {
-        Ok(r) => r,
-        Err(e) => {
-            // Cartridges already finished keep their committed part of the session.
-            if cat.in_transaction() {
-                let _ = cat.rollback();
-            }
-            return Err(e);
-        }
-    };
+    // Whatever is still staged belongs to cartridges that were not finished; those that were
+    // keep their part of the session.
+    drop(staging);
+    let (mut report, writeback, wstats) = result?;
+    report.session_id = cat.real_session(report.session_id);
     report.writer = wstats.first().cloned().unwrap_or_default();
     report.writers = wstats;
     write_back(cat, &writeback);
@@ -2931,7 +2995,7 @@ pub fn write_volume_catalog(
     at: u64,
     encrypt: Option<&Key>,
 ) -> Result<u64> {
-    let tmp = tempfile::Builder::new().prefix("ltoarc-volcat").tempdir()?;
+    let tmp = tempfile::Builder::new().prefix("ltoarc-volcat").permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700)).tempdir()?;
     let path = tmp.path().join("volume.db");
     cat.export_volume(volume.id, &path)?;
     let raw = std::fs::read(&path)?;
@@ -3007,5 +3071,27 @@ mod motion_tests {
         assert!(sum.thrash_secs.is_some());
         sum.merge(&m);
         assert_eq!(sum.thrash_secs, None);
+    }
+}
+
+#[cfg(test)]
+mod stream_tests {
+    use super::*;
+
+    #[test]
+    fn only_the_program_of_a_stream_is_kept() {
+        for (command, name) in [
+            ("pg_basebackup -Ft -D - -X fetch", "pg_basebackup"),
+            ("/usr/bin/mysqldump -psecret db", "mysqldump"),
+            ("PGPASSWORD=secret LANG=C pg_dump db | zstd", "pg_dump"),
+            ("PGPASSWORD='my secret' pg_dump db", "sh"),
+            ("P=$(cat secret) pg_dump", "sh"),
+            ("P=\"a secret\" pg_dump", "sh"),
+            ("(cd /x; tar c .)", "sh"),
+            ("P=secret", "sh"),
+            ("", "sh"),
+        ] {
+            assert_eq!(program(command), name, "{command}");
+        }
     }
 }

@@ -7,12 +7,12 @@ use clap::Subcommand;
 use ltoarc_catalog::{DriveRow, LibraryRow, VolumeRow};
 use ltoarc_device::m8::{self, M8Status};
 use ltoarc_engine::tapeio::{inspect, write_label, Content};
-use ltoarc_device::{parse_barcode, Element, ElementType, Error as DevError, Generation, Readiness, TapeDrive};
+use ltoarc_device::{parse_barcode, Access, Changer, Element, ElementType, Error as DevError, Generation, Inventory, Readiness, TapeDrive};
 use ltoarc_format::VolumeLabel;
 use ltoarc_scsi::density::LTO7;
 use ltoarc_scsi::mam::{self, id, Attribute};
 
-use crate::ctx::{opt, Ctx, READY_TIMEOUT};
+use crate::ctx::{opt, Ctx, Purpose, READY_TIMEOUT};
 use crate::hold::Hold;
 use crate::table::{when, Table};
 
@@ -205,7 +205,8 @@ fn register(ctx: &Ctx, only: Option<&str>) -> Result<()> {
     }
     let mut t = Table::new(&["BARCODE", "GEN", "KIND", "STATE", "LOCATION", ""]);
     for lib in &libs {
-        let inv = ctx.read_inventory(lib)?;
+        // With the robot held: a cartridge another process moves meanwhile would look lost.
+        let (_arm, _, inv) = ctx.hold_changer(lib)?;
         let mut present = Vec::new();
         // Places holding a cartridge without a readable barcode, and of those the ones where
         // the catalog records none.
@@ -310,7 +311,7 @@ fn unregister(ctx: &Ctx, barcode: &str, force: bool, yes: bool) -> Result<()> {
             sids.dedup();
             bail!("{} holds {} session(s); add --force to forget them with it", v.barcode, sids.len());
         }
-        crate::archive::confirm_loss(ctx, std::slice::from_ref(&v), yes, "forget")?;
+        crate::archive::confirm_loss(ctx, std::slice::from_ref(&v), &[], yes, "forget")?;
     }
     let gone = ctx.cat.forget_volume(v.id)?;
     ctx.cat.delete_volume(v.id)?;
@@ -376,7 +377,7 @@ fn register_unlabelled(ctx: &Ctx, library: Option<&str>, place: &str, name: &str
     if before.is_none() {
         check_name(name)?;
     }
-    let inv = ctx.read_inventory(&lib)?;
+    let (_arm, _, inv) = ctx.hold_changer(&lib)?;
     let el = inv.element(addr as u16).ok_or_else(|| anyhow!("{} reports no element for {at}", lib.name))?;
     if !el.full {
         bail!("{} {at} is empty", lib.name);
@@ -490,47 +491,142 @@ fn list(ctx: &Ctx) -> Result<()> {
     Ok(())
 }
 
-/// Load a cartridge (if it is not already in a drive). Returns the drive row and handle.
-/// Load a cartridge for reading (into a drive that can at least read it).
+/// Load a cartridge for reading (into a drive that can at least read it), if it is not
+/// already in a drive. Returns the drive row and handle.
 pub fn load(ctx: &Ctx, barcode: &str, named: Option<&str>) -> Result<(DriveRow, Box<dyn TapeDrive>)> {
-    load_for(ctx, barcode, named, false)
+    load_for(ctx, barcode, named, Purpose::Read, false).map(|(d, drive, _)| (d, drive))
+}
+
+/// Load a cartridge for reading while this process uses the drives it holds for something else.
+pub fn load_beside(ctx: &Ctx, barcode: &str, named: Option<&str>) -> Result<(DriveRow, Box<dyn TapeDrive>)> {
+    load_for(ctx, barcode, named, Purpose::Read, true).map(|(d, drive, _)| (d, drive))
 }
 
 /// Load a cartridge into a drive that can write it.
 pub fn load_rw(ctx: &Ctx, barcode: &str, named: Option<&str>) -> Result<(DriveRow, Box<dyn TapeDrive>)> {
-    load_for(ctx, barcode, named, true)
+    load_for(ctx, barcode, named, Purpose::Write, false).map(|(d, drive, _)| (d, drive))
 }
 
-/// Where cartridge `barcode` is: its library, a changer for it, its inventory and element.
+/// Which cartridges a session may write to: those with room; with `--overwrite`, any of its
+/// sets, but only as they were when the user agreed to lose what they hold. That may be hours
+/// before the session gets to one, and what another process wrote to it since is not the
+/// user's to lose.
+#[derive(Clone, Debug, Default)]
+pub struct Overwrite(Option<std::collections::HashMap<i64, Held>>);
+
+/// A cartridge's volume UUID and the session parts on it: (session, copy, first block).
+type Held = (Option<String>, Vec<(i64, i64, i64)>);
+
+fn held(ctx: &Ctx, v: &VolumeRow) -> Result<Held> {
+    Ok((v.uuid.clone(), ctx.cat.volume_sessions(v.id)?.iter().map(|sv| (sv.session_id, sv.copy, sv.start_object)).collect()))
+}
+
+impl Overwrite {
+    /// May overwrite `vols` with what they hold now.
+    pub fn agreed(ctx: &Ctx, vols: &[VolumeRow]) -> Result<Overwrite> {
+        Ok(Overwrite(Some(vols.iter().map(|v| Ok((v.id, held(ctx, &ctx.volume(&v.barcode)?)?))).collect::<Result<_>>()?)))
+    }
+
+    pub fn on(&self) -> bool {
+        self.0.is_some()
+    }
+
+    /// What keeps a session from writing to cartridge `v` ("filled", "wrote to": what another
+    /// process did with it since), if anything does.
+    fn refuses(&self, ctx: &Ctx, v: &VolumeRow) -> Result<Option<&'static str>> {
+        Ok(match &self.0 {
+            _ if !crate::ctx::usable(v, self.on()) => Some("filled"),
+            Some(seen) if seen.get(&v.id) != Some(&held(ctx, v)?) => Some("wrote to"),
+            _ => None,
+        })
+    }
+}
+
+/// Load cartridge `first` to write to it; when another process filled it while this one waited
+/// for the drive (or, with `--overwrite`, wrote to it), the next of `queue` that will do.
+/// Returns which one it is, too.
+pub fn load_first(
+    ctx: &Ctx,
+    first: String,
+    queue: &mut std::collections::VecDeque<String>,
+    named: Option<&str>,
+    overwrite: &Overwrite,
+) -> Result<(String, DriveRow, Box<dyn TapeDrive>)> {
+    let mut bc = first;
+    loop {
+        let (d, mut drive) = load_rw(ctx, &bc, named)?;
+        let Some(did) = overwrite.refuses(ctx, &ctx.volume(&bc)?)? else { return Ok((bc, d, drive)) };
+        put_away(ctx, &d, &mut *drive, &bc)?;
+        ctx.leases.release(&d);
+        let next = loop {
+            let n = queue.pop_front().ok_or_else(|| anyhow!("another process {did} {bc} meanwhile, and the tape set has no further cartridge to write to"))?;
+            let v = ctx.volume(&n)?;
+            if overwrite.refuses(ctx, &v)?.is_none() && v.library_id.is_some_and(|l| ctx.writers(l, &v).is_ok_and(|w| !w.is_empty())) {
+                break n;
+            }
+        };
+        crate::note!("another process {did} {bc} meanwhile; continuing with {next}");
+        bc = next;
+    }
+}
+
+/// A drive, open, with the cartridge in it.
+type Loaded = (DriveRow, Box<dyn TapeDrive>, VolumeRow);
+
+/// The next cartridge of `queue` that a free drive (other than drive `not`) can write, loaded
+/// and ready to be written to. None: there is no such drive or cartridge.
+pub fn load_next(
+    ctx: &Ctx,
+    queue: &mut std::collections::VecDeque<String>,
+    not: Option<i64>,
+    pool: Option<String>,
+    overwrite: &Overwrite,
+) -> Result<Option<Loaded>> {
+    while let Some((bc, d)) = next_writer(ctx, queue, not)? {
+        let (d, mut drive) = load_rw(ctx, &bc, Some(&d.name))?;
+        if let Some(did) = overwrite.refuses(ctx, &ctx.volume(&bc)?)? {
+            crate::note!("another process {did} {bc} meanwhile; it is left alone");
+            put_away(ctx, &d, &mut *drive, &bc)?;
+            ctx.leases.release(&d);
+            continue;
+        }
+        let v = ready_for_append(ctx, &d, &mut *drive, &bc, pool, overwrite)?;
+        return Ok(Some((d, drive, v)));
+    }
+    Ok(None)
+}
+
+/// Where cartridge `barcode` is: its library, that library's inventory and its element there.
 /// One that is in no library is asked for (operator request) when `--wait-tapes` allows,
 /// and looked for in every library until it turns up.
-type Located = (VolumeRow, LibraryRow, Box<dyn ltoarc_device::Changer>, ltoarc_device::Inventory, ltoarc_device::Element);
+type Located = (VolumeRow, LibraryRow, Inventory, Element);
 
 pub fn locate(ctx: &Ctx, barcode: &str) -> Result<Located> {
     let started = std::time::Instant::now();
     let mut asked = false;
     loop {
-        let v = ctx.volume(barcode)?;
-        if let Some(lib) = v.library_id.map(|id| ctx.cat.library_by_id(id)).transpose()?.flatten() {
-            let mut changer = ctx.open_changer(&lib)?;
-            let inv = ctx.inventory(&lib, &mut *changer)?;
-            if let Some(el) = ctx.find_element(&v, &inv) {
-                return Ok((v, lib, changer, inv, el));
+        if let Some(lib) = ctx.volume(barcode)?.library_id.map(|id| ctx.cat.library_by_id(id)).transpose()?.flatten() {
+            // The robot is held only to look: another process may move the cartridge after.
+            let (_arm, _, inv) = ctx.hold_changer(&lib)?;
+            let v = ctx.volume(barcode)?;
+            if let Some(el) = find_in(ctx, &v, &lib, &inv) {
+                return Ok((v, lib, inv, el));
             }
         }
         // Inserted somewhere else (or put back after being offsite)?
         for lib in ctx.cat.libraries()? {
             let Ok(mut changer) = ctx.open_changer(&lib) else { continue };
+            let _arm = ctx.leases.changer(&lib)?;
             let inv = ctx.inventory(&lib, &mut *changer)?;
             if let Some(el) = inv.elements.iter().find(|e| e.full && e.barcode.as_deref().is_some_and(|b| b.eq_ignore_ascii_case(barcode))).cloned() {
-                let mut v = v.clone();
+                let mut v = ctx.volume(barcode)?;
                 v.library_id = Some(lib.id);
                 v.element = Some(el.address as i64);
                 ctx.cat.update_volume(&v)?;
                 if asked {
                     crate::note!("{barcode} found in {} {}", lib.name, lib.element_name(el.address as i64));
                 }
-                return Ok((v, lib, changer, inv, el));
+                return Ok((v, lib, inv, el));
             }
         }
         let Some(limit) = ctx.wait_tapes else {
@@ -548,52 +644,128 @@ pub fn locate(ctx: &Ctx, barcode: &str) -> Result<Located> {
     }
 }
 
-fn load_for(ctx: &Ctx, barcode: &str, named: Option<&str>, write: bool) -> Result<(DriveRow, Box<dyn TapeDrive>)> {
-    let (v, lib, mut changer, inv, el) = locate(ctx, barcode)?;
-    if el.kind == ElementType::DataTransfer {
-        let d = ctx
-            .cat
-            .drives()?
-            .into_iter()
-            .find(|d| d.library_id == Some(lib.id) && crate::ctx::bay(d, &inv) == Some(el.address))
-            .ok_or_else(|| anyhow!("{barcode} is in a drive bay this catalog does not know; run `ltoarc hw scan`"))?;
-        if named.is_some_and(|n| n != d.name && n != d.serial) {
+/// Where cartridge `v` is in library `lib`; one without barcode, only when the catalog has it
+/// in that library.
+fn find_in(ctx: &Ctx, v: &VolumeRow, lib: &LibraryRow, inv: &Inventory) -> Option<Element> {
+    if !v.labelled && v.library_id != Some(lib.id) {
+        return None;
+    }
+    ctx.find_element(v, inv)
+}
+
+/// The cartridge in element `e` as the catalog knows it: by its barcode or, without one, by
+/// the place it was last put in. None: the catalog does not know it.
+fn holder_of(ctx: &Ctx, lib: &LibraryRow, e: &Element) -> Result<Option<VolumeRow>> {
+    Ok(match &e.barcode {
+        Some(b) => ctx.cat.volume(b)?,
+        None => ctx.cat.unlabelled_at(lib.id, e.address as i64)?,
+    })
+}
+
+/// Drive `d` holds a cartridge the catalog does not know (`e` is its bay): nobody could tell
+/// where it went, so only `tape unload` takes it out.
+fn stranger(d: &DriveRow, e: &Element) -> anyhow::Error {
+    let what = e.barcode.as_ref().map_or("a cartridge".to_string(), |b| format!("{b},"));
+    anyhow!("drive {} holds {what} which this catalog does not know; take it out first (`ltoarc tape unload --drive {}`)", d.name, d.name)
+}
+
+/// The drive in bay `bay` of `lib`, which holds cartridge `barcode`.
+fn drive_in_bay(ctx: &Ctx, lib: &LibraryRow, inv: &Inventory, bay: u16, barcode: &str) -> Result<DriveRow> {
+    ctx.cat
+        .drives()?
+        .into_iter()
+        .find(|d| d.library_id == Some(lib.id) && crate::ctx::bay(d, inv) == Some(bay))
+        .ok_or_else(|| anyhow!("{barcode} is in a drive bay this catalog does not know; run `ltoarc hw scan`"))
+}
+
+/// Load a cartridge for `what`. Returns the drive, its lease taken, and whether the cartridge
+/// had to be moved there.
+///
+/// Getting the lease of a drive can take hours, while other processes move cartridges, this
+/// one among them perhaps. So what the library shows before only says which drive to wait for;
+/// it is read again with the lease taken, and if the cartridge turns out to be somewhere this
+/// drive is no use for, the lease is given back and the choice made afresh.
+fn load_for(ctx: &Ctx, barcode: &str, named: Option<&str>, what: Purpose, beside: bool) -> Result<(DriveRow, Box<dyn TapeDrive>, bool)> {
+    let named = named.map(|n| ctx.drive(n)).transpose()?.map(|d| d.name);
+    // Leases held already (other drives of this session) are not this function's to give back.
+    let mine: Vec<i64> = ctx.cat.drives()?.iter().filter(|d| ctx.leases.holds(d)).map(|d| d.id).collect();
+    loop {
+        let (v, lib, inv, el) = locate(ctx, barcode)?;
+        let d = if el.kind == ElementType::DataTransfer {
+            // In a drive: that one, once nobody uses it.
+            let d = drive_in_bay(ctx, &lib, &inv, el.address, barcode)?;
+            ctx.lease(&d)?;
+            d
+        } else {
+            ctx.choose_drive(&lib, &inv, &v, named.as_deref(), what, beside)?
+        };
+        let r = load_into(ctx, &lib, &d, barcode, named.as_deref(), what);
+        if let Ok(Some((drive, moved))) = r {
+            return Ok((d, drive, moved));
+        }
+        if !mine.contains(&d.id) {
+            ctx.leases.release(&d);
+        }
+        r?;
+    }
+}
+
+/// Load `barcode` into drive `d`, whose lease is held (see [`load_for`]). None: the cartridge
+/// is somewhere else than expected, and another drive has to be chosen.
+fn load_into(ctx: &Ctx, lib: &LibraryRow, d: &DriveRow, barcode: &str, named: Option<&str>, what: Purpose) -> Result<Option<(Box<dyn TapeDrive>, bool)>> {
+    let (arm, mut changer, inv) = ctx.hold_changer(lib)?;
+    let v = ctx.volume(barcode)?;
+    let Some(el) = find_in(ctx, &v, lib, &inv) else { return Ok(None) };
+    let bay = bay_in(d, lib, &inv)?;
+    let other = named.is_some_and(|n| n != d.name);
+    if el.address == bay {
+        drop(arm);
+        if other {
             bail!("{barcode} is already in drive {}", d.name);
         }
-        if write && crate::ctx::access(&d, &v) != ltoarc_device::Access::ReadWrite {
+        if what == Purpose::Write && crate::ctx::access(d, &v) != Access::ReadWrite {
             bail!("{barcode} is in drive {}, which cannot write {} media", d.name, opt(&v.generation));
         }
-        let mut drive = ctx.open_drive(&d)?;
+        if what == Purpose::AskM8 && crate::ctx::can(d, &v, what) == Access::None {
+            bail!("{barcode} is in drive {}, and only LTO-8 drives can make M8 cartridges; unload it first", d.name);
+        }
+        let mut drive = ctx.open_drive(d)?;
         if drive.readiness()? != Readiness::Ready {
             drive.load()?;
             drive.wait_ready(READY_TIMEOUT)?;
         }
         crate::note!("{barcode} is in drive {}", d.name);
-        return Ok((d, drive));
+        return Ok(Some((drive, false)));
     }
-    let d = ctx.choose_drive(&lib, &inv, &v, named, write)?;
-    let bay = crate::ctx::bay(&d, &inv).ok_or_else(|| anyhow!("drive {} reports no bay in {}; run `ltoarc hw scan`", d.name, lib.name))? as i64;
-    if let Some(held) = inv.element(bay as u16).filter(|e| e.full) {
+    if el.kind == ElementType::DataTransfer || other || crate::ctx::can(d, &v, what) == Access::None {
+        return Ok(None);
+    }
+    if let Some(held) = inv.element(bay).filter(|e| e.full) {
         // The drive holds another cartridge: put it back and load this one.
-        let holder = match &held.barcode {
-            Some(b) => Some(b.clone()),
-            None => ctx.cat.unlabelled_at(lib.id, bay)?.map(|v| v.barcode),
-        };
-        let holder = holder.ok_or_else(|| anyhow!("drive {} holds a cartridge this catalog does not know; unload it first", d.name))?;
-        let mut drive = ctx.open_drive(&d)?;
-        exchange(ctx, &d, &mut *drive, &holder, barcode)?;
+        let holder = holder_of(ctx, lib, held)?.ok_or_else(|| stranger(d, held))?;
+        // (Unloading takes a while; others may use the robot meanwhile.)
+        drop(arm);
+        let mut drive = ctx.open_drive(d)?;
+        match exchange(ctx, d, &mut *drive, &holder.barcode, barcode) {
+            Err(e) if e.is::<Taken>() => return Ok(None),
+            r => r?,
+        }
         crate::note!("{barcode} loaded in drive {}", d.name);
-        return Ok((d, drive));
+        return Ok(Some((drive, true)));
     }
     crate::note!("moving {barcode} from {} {} to drive {} ...", lib.name, lib.element_name(el.address as i64), d.name);
-    let mut v = {
-        let _arm = ctx.leases.changer(&lib)?;
-        let _hold = Hold::new();
-        changer.move_medium(el.address, bay as u16)?;
-        // In the drive bay now, whatever the drive makes of it.
-        moved(ctx, barcode, &lib, bay, &format!("loaded into {}", d.name))?
-    };
-    let mut drive = ctx.open_drive(&d)?;
+    // In the drive bay after this, whatever the drive makes of it.
+    robot_move(ctx, lib, &mut *changer, Some(barcode), el.address, bay, &format!("loaded into {}", d.name))?;
+    drop(arm);
+    let mut drive = ctx.open_drive(d)?;
+    settle(ctx, d, &mut *drive, barcode)?;
+    crate::note!("{barcode} loaded in drive {}", d.name);
+    Ok(Some((drive, true)))
+}
+
+/// After the robot put cartridge `barcode` in drive `d`: wait until the drive has it ready, and
+/// record what the drive says about it.
+fn settle(ctx: &Ctx, d: &DriveRow, drive: &mut dyn TapeDrive, barcode: &str) -> Result<()> {
     match drive.wait_ready(READY_TIMEOUT) {
         Ok(()) => {}
         Err(DevError::NotReady(_)) => {
@@ -602,22 +774,74 @@ fn load_for(ctx: &Ctx, barcode: &str, named: Option<&str>, write: bool) -> Resul
         }
         Err(e) => return Err(e.into()),
     }
-    learn_generation(&mut *drive, &mut v);
+    let mut v = ctx.volume(barcode)?;
+    learn_generation(drive, &mut v);
     ctx.cat.update_volume(&v)?;
-    ctx.snapshot(&d, &mut *drive, Some(barcode), "load");
-    crate::note!("{barcode} loaded in drive {}", d.name);
-    Ok((d, drive))
+    ctx.snapshot(d, drive, Some(barcode), "load");
+    Ok(())
 }
 
-/// Record that the robot put cartridge `barcode` at `element` of `lib` (and why, in the event
-/// log). Call it right after the move, under the same [`Hold`].
-fn moved(ctx: &Ctx, barcode: &str, lib: &LibraryRow, element: i64, why: &str) -> Result<VolumeRow> {
+/// Have the robot of `lib`, which is held, move cartridge `name` (None: one the catalog does
+/// not know) from one element to another, and record that (`why` goes in the event log). When
+/// the move fails, the library is asked where the cartridge is now, and that is recorded.
+pub fn robot_move(ctx: &Ctx, lib: &LibraryRow, changer: &mut dyn Changer, name: Option<&str>, from: u16, to: u16, why: &str) -> Result<()> {
+    // A stop waits until the cartridge is in place and recorded.
+    let _hold = Hold::new();
+    let place = |e: u16| lib.element_name(e as i64);
+    if let Err(e) = changer.move_medium(from, to) {
+        if let Some(name) = name {
+            match find_after_failed_move(ctx, lib, changer, name, from, to) {
+                Ok(Some(at)) if at == from => {}
+                Ok(Some(at)) => crate::note!("note: {name} is in {} {} after the failed move", lib.name, place(at)),
+                Ok(None) => crate::note!("warning: the library does not say where {name} is after the failed move; look, and run `ltoarc tape register`"),
+                Err(e2) => crate::note!("warning: could not find out where {name} is after the failed move ({e2:#}); run `ltoarc tape register`"),
+            }
+        }
+        return Err(anyhow::Error::from(e).context(format!("moving {} from {} {} to {}", name.unwrap_or("a cartridge"), lib.name, place(from), place(to))));
+    }
+    match name {
+        Some(name) => moved(ctx, name, lib, to as i64, why)
+            .with_context(|| format!("{name} was moved to {} {}, but the catalog could not be told; run `ltoarc tape register`", lib.name, place(to))),
+        None => Ok(ctx.cat.unnamed_moved(lib.id, from as i64, to as i64)?),
+    }
+}
+
+/// Where cartridge `name` is after the robot failed to move it, recorded when that is not where
+/// the catalog has it. One without barcode is where it was if that is still full; else it is
+/// the one cartridge the catalog does not know that is where it was to go, or that the library
+/// says came from where it was.
+fn find_after_failed_move(ctx: &Ctx, lib: &LibraryRow, changer: &mut dyn Changer, name: &str, from: u16, to: u16) -> Result<Option<u16>> {
+    let inv = ctx.inventory(lib, changer)?;
+    let v = ctx.volume(name)?;
+    let bare = |e: &&Element| e.full && e.barcode.is_none() && e.kind != ElementType::Transport;
+    let at = if v.labelled {
+        inv.find_barcode(name).filter(|e| e.kind != ElementType::Transport)
+    } else if let Some(e) = inv.element(from).filter(bare) {
+        Some(e)
+    } else {
+        let mut new = Vec::new();
+        for e in inv.elements.iter().filter(bare).filter(|e| e.address == to || e.source == Some(from)) {
+            if ctx.cat.unlabelled_at(lib.id, e.address as i64)?.is_none() {
+                new.push(e);
+            }
+        }
+        if new.len() == 1 { new.pop() } else { None }
+    };
+    let Some(at) = at.map(|e| e.address) else { return Ok(None) };
+    if v.library_id != Some(lib.id) || v.element != Some(at as i64) {
+        moved(ctx, name, lib, at as i64, &format!("found in {} {} after a failed move", lib.name, lib.element_name(at as i64)))?;
+    }
+    Ok(Some(at))
+}
+
+/// Record that cartridge `barcode` is at `element` of `lib` now (and why, in the event log).
+fn moved(ctx: &Ctx, barcode: &str, lib: &LibraryRow, element: i64, why: &str) -> Result<()> {
     let mut v = ctx.volume(barcode)?;
     v.library_id = Some(lib.id);
     v.element = Some(element);
     ctx.cat.update_volume(&v)?;
     ctx.cat.log_event("tape", barcode, why)?;
-    Ok(v)
+    Ok(())
 }
 
 /// Fill in the generation from what the drive reports, when the barcode did not say.
@@ -655,49 +879,31 @@ fn unload(ctx: &Ctx, named: Option<&str>, slot: Option<i64>) -> Result<()> {
     for d in drives {
         let Some(lib) = d.library_id.and_then(|id| ctx.cat.library_by_id(id).ok().flatten()) else { continue };
         let inv = ctx.read_inventory(&lib)?;
-        if let Some(bay) = crate::ctx::bay(&d, &inv).and_then(|e| inv.element(e)).filter(|e| e.full) {
-            targets.push((d, lib, inv.clone(), bay.clone()));
+        if crate::ctx::bay(&d, &inv).and_then(|e| inv.element(e)).is_some_and(|e| e.full) {
+            targets.push((d, lib));
         }
     }
-    let (d, lib, inv, bay) = match targets.len() {
+    let (d, lib) = match targets.len() {
         0 => bail!("no drive holds a cartridge"),
         1 => targets.remove(0),
         _ => bail!("several drives hold cartridges; choose one with --drive"),
     };
-    // Unlabelled cartridges are known by the element the catalog last put them in.
-    let barcode = match &bay.barcode {
-        Some(b) => Some(b.clone()),
-        None => ctx.cat.unlabelled_at(lib.id, bay.address as i64)?.map(|v| v.barcode),
-    };
     let mut drive = ctx.open_drive(&d)?;
-    if drive.readiness()? == Readiness::Ready {
-        ctx.snapshot(&d, &mut *drive, barcode.as_deref(), "unload");
-    }
-    println!("unloading drive {} ...", d.name);
-    match drive.unload() {
-        Ok(()) | Err(DevError::NoMedium) => {}
-        Err(e) => return Err(e.into()),
-    }
-    let dst = match slot {
-        Some(n) => lib.slot_address(n).ok_or_else(|| anyhow!("{} has no slot {n}", lib.name))?,
-        None => bay
-            .source
-            .filter(|s| inv.element(*s).is_some_and(|e| e.kind == ElementType::Storage && !e.full))
-            .map(|s| s as i64)
-            .or_else(|| inv.first_empty_slot().map(|e| e.address as i64))
-            .ok_or_else(|| anyhow!("{} has no free slot", lib.name))?,
+    // What it holds now: a process that was using it may have put its cartridge back.
+    let inv = ctx.read_inventory(&lib)?;
+    let Some(held) = inv.element(bay_in(&d, &lib, &inv)?).filter(|e| e.full) else {
+        bail!("drive {} holds no cartridge any more: the process that used it put it back", d.name);
     };
-    {
-        let _arm = ctx.leases.changer(&lib)?;
-        let _hold = Hold::new();
-        ctx.open_changer(&lib)?.move_medium(bay.address, dst as u16)?;
-        if let Some(bc) = &barcode {
-            if ctx.cat.volume(bc)?.is_some() {
-                moved(ctx, bc, &lib, dst, &format!("unloaded from {} to {}", d.name, lib.element_name(dst)))?;
-            }
-        }
+    let to = slot.map(|n| lib.slot_address(n).ok_or_else(|| anyhow!("{} has no slot {n}", lib.name))).transpose()?.map(|a| a as u16);
+    if let Some(to) = to.filter(|a| inv.element(*a).is_some_and(|e| e.full)) {
+        bail!("{} {} is not empty", lib.name, lib.element_name(to as i64));
     }
-    println!("{} returned to {} {}", barcode.as_deref().unwrap_or("cartridge"), lib.name, lib.element_name(dst));
+    let barcode = holder_of(ctx, &lib, held)?.map(|v| v.barcode);
+    println!("unloading drive {} ...", d.name);
+    eject(ctx, &d, &mut *drive, barcode.as_deref())?;
+    let (_arm, mut changer, inv) = ctx.hold_changer(&lib)?;
+    let (name, dst) = clear_bay(ctx, &d, &lib, &mut *changer, &inv, None, to)?.ok_or_else(|| anyhow!("the cartridge is not in drive {} any more", d.name))?;
+    println!("{name} returned to {} {}", lib.name, lib.element_name(dst));
     Ok(())
 }
 
@@ -735,7 +941,7 @@ fn info(ctx: &Ctx, barcode: Option<&str>, named: Option<&str>) -> Result<()> {
     }
     let target = match (named, barcode) {
         (Some(n), _) => Some(ctx.drive(n)?),
-        (None, Some(bc)) => ctx.drive_holding(bc)?.map(|(d, _)| d),
+        (None, Some(bc)) => lease_holding(ctx, bc)?,
         (None, None) => bail!("give a barcode or --drive"),
     };
     let Some(d) = target else { return Ok(()) };
@@ -795,6 +1001,19 @@ fn info(ctx: &Ctx, barcode: Option<&str>, named: Option<&str>) -> Result<()> {
     Ok(())
 }
 
+/// The drive cartridge `barcode` is in, with its lease taken; None when it is in none, or was
+/// put back while this waited for the drive.
+fn lease_holding(ctx: &Ctx, barcode: &str) -> Result<Option<DriveRow>> {
+    while let Some((d, _)) = ctx.drive_holding(barcode)? {
+        ctx.lease(&d)?;
+        if ctx.drive_holding(barcode)?.is_some_and(|(now, _)| now.id == d.id) {
+            return Ok(Some(d));
+        }
+        ctx.leases.release(&d);
+    }
+    Ok(None)
+}
+
 /// `tape m8-test`: ask an LTO-8 drive whether the cartridge can still become an M8 (see
 /// [`m8::m8_status`]). Nothing is written to it; the answer goes to its events with its usage,
 /// so what counts as "new enough" can be learned over time. A cartridge the test loads goes
@@ -804,36 +1023,16 @@ fn m8_test(ctx: &Ctx, barcode: &str, named: Option<&str>, keep_loaded: bool) -> 
     if v.kind == "cleaning" {
         bail!("{barcode} is a cleaning cartridge");
     }
-    let was_loaded = ctx.drive_holding(barcode)?.is_some();
-    let named = match named {
-        Some(n) => Some(n.to_string()),
-        None if was_loaded => None,
-        None => lto8_drive(ctx, &v)?.map(|d| d.name),
-    };
-    let done = m8_ask(ctx, barcode, named.as_deref());
-    if done.is_ok() && !was_loaded && !keep_loaded {
+    let (d, mut drive, moved) = load_for(ctx, barcode, named, Purpose::AskM8, false)?;
+    m8_ask(ctx, barcode, &d, &mut *drive)?;
+    drop(drive);
+    if moved && !keep_loaded {
         put_back_all(ctx);
     }
-    done
+    Ok(())
 }
 
-/// An attached LTO-8 drive in the library of `v`, a free one if there is one: only LTO-8
-/// drives make M8 cartridges. None when `v` is in no known library (loading finds it).
-fn lto8_drive(ctx: &Ctx, v: &VolumeRow) -> Result<Option<DriveRow>> {
-    let Some(lib) = v.library_id.map(|id| ctx.cat.library_by_id(id)).transpose()?.flatten() else { return Ok(None) };
-    let drives: Vec<DriveRow> = ctx
-        .attached_drives()?
-        .into_iter()
-        .filter(|d| d.library_id == Some(lib.id) && d.generation.as_deref() == Some(Generation::Lto8.name()))
-        .collect();
-    let inv = ctx.read_inventory(&lib)?;
-    let free = |d: &DriveRow| crate::ctx::bay(&d, &inv).and_then(|e| inv.element(e)).is_some_and(|e| !e.full);
-    let d = drives.iter().find(|d| free(d)).or(drives.first()).cloned();
-    d.map(Some).ok_or_else(|| anyhow!("no attached LTO-8 drive in {}: only LTO-8 drives can make M8 cartridges", lib.name))
-}
-
-fn m8_ask(ctx: &Ctx, barcode: &str, named: Option<&str>) -> Result<()> {
-    let (d, mut drive) = load(ctx, barcode, named)?;
+fn m8_ask(ctx: &Ctx, barcode: &str, d: &DriveRow, drive: &mut dyn TapeDrive) -> Result<()> {
     let attrs = drive.read_attributes(0).unwrap_or_default();
     let n = |i: u16| attrs.iter().find(|a| a.id == i).and_then(|a| a.as_u64());
     let count = |i: u16, what: &str| match n(i) {
@@ -859,12 +1058,12 @@ fn m8_ask(ctx: &Ctx, barcode: &str, named: Option<&str>) -> Result<()> {
             println!("made         {made}");
         }
     }
-    if m8::m8_preferred(&mut *drive)? == Some(true) {
+    if m8::m8_preferred(drive)? == Some(true) {
         // Set by a library, a tool, or by hand; it lasts until the cartridge is unloaded.
         println!("warning      the drive already prefers M8 for LTO-7 cartridges (left so): formatting or writing");
         println!("             an eligible one from the start makes it an M8 for good");
     }
-    let status = m8::m8_status(&mut *drive)?;
+    let status = m8::m8_status(drive)?;
     let verdict = match &status {
         M8Status::Eligible => "eligible".to_string(),
         M8Status::AlreadyM8 => "already M8".to_string(),
@@ -906,7 +1105,14 @@ fn init(
         println!("re-run with --yes to do it.");
         return Ok(());
     }
+    let sessions = |id: i64| -> Result<Vec<i64>> { Ok(ctx.cat.volume_sessions(id)?.iter().map(|p| p.session_id).collect()) };
+    let before = sessions(v.id)?;
     let (d, mut drive) = load_rw(ctx, barcode, named)?;
+    // The cartridge may have been in use for hours meanwhile.
+    let v = ctx.volume(barcode)?;
+    if sessions(v.id)?.iter().any(|s| !before.contains(s)) {
+        bail!("another process wrote to {barcode} while this one waited for the drive; nothing was done to it");
+    }
     let mut actions = Vec::new();
     let mut want_m8 = want_m8;
     match inspect(&mut *drive)? {
@@ -1226,12 +1432,16 @@ fn make_m8(ctx: &Ctx, drive: &mut dyn TapeDrive, barcode: &str) -> Result<()> {
 }
 
 /// With `overwrite` the cartridge is started afresh whatever it holds: relabelled, and what
-/// the catalog had on it forgotten (the caller has had that confirmed).
-pub fn ready_for_append(ctx: &Ctx, d: &DriveRow, drive: &mut dyn TapeDrive, barcode: &str, pool: Option<String>, overwrite: bool) -> Result<VolumeRow> {
+/// the catalog had on it forgotten.
+pub fn ready_for_append(ctx: &Ctx, d: &DriveRow, drive: &mut dyn TapeDrive, barcode: &str, pool: Option<String>, overwrite: &Overwrite) -> Result<VolumeRow> {
     let v = ctx.volume(barcode)?;
     if v.kind == "cleaning" {
         bail!("{barcode} is a cleaning cartridge");
     }
+    if let Some(did) = overwrite.refuses(ctx, &v)? {
+        bail!("another process {did} {barcode} meanwhile");
+    }
+    let overwrite = overwrite.on();
     if v.uuid.is_none() {
         return match inspect(drive)? {
             Content::Blank => {
@@ -1293,14 +1503,14 @@ fn print_recovery(barcode: &str, r: &ltoarc_engine::recover::Recovery) {
         "stale" => crate::note!("{barcode}: something other than ltoarc wrote to it after its last catalog; check it with `ltoarc tape scan`"),
         other => crate::note!("{barcode}: {other}"),
     }
-    for e in r.scan.errors.iter().take(5) {
+    for e in r.scan.errors.iter().take(5).chain(&r.scan.notes) {
         crate::note!("  note: {e}");
     }
 }
 
 fn recover(ctx: &Ctx, barcode: &str, named: Option<&str>) -> Result<()> {
-    let v = ctx.volume(barcode)?;
     let (_, mut drive) = load_rw(ctx, barcode, named)?;
+    let v = ctx.volume(barcode)?;
     let r = ltoarc_engine::recover::recover_volume(&ctx.cat, &mut *drive, &v, &ctx.keys)?;
     print_recovery(barcode, &r);
     ctx.cat.log_event("recover", barcode, &r.state)?;
@@ -1332,100 +1542,126 @@ fn put_back(ctx: &Ctx, d: &DriveRow) -> Result<()> {
     let inv = ctx.read_inventory(&lib)?;
     let Some(bay) = crate::ctx::bay(d, &inv).map(i64::from) else { return Ok(()) };
     let Some(held) = inv.element(bay as u16).filter(|e| e.full) else { return Ok(()) };
-    let holder = match &held.barcode {
-        Some(b) => ctx.cat.volume(b)?.map(|v| v.barcode),
-        None => ctx.cat.unlabelled_at(lib.id, bay)?.map(|v| v.barcode),
-    };
-    let holder = holder.ok_or_else(|| anyhow!("it holds a cartridge this catalog does not know"))?;
+    let holder = holder_of(ctx, &lib, held)?.ok_or_else(|| anyhow!("it holds a cartridge this catalog does not know"))?;
     let mut drive = ctx.open_drive(d)?;
-    let dst = put_away(ctx, d, &mut *drive, &holder)?;
-    crate::note!("put back  {holder} in {} {}", lib.name, lib.element_name(dst));
+    if let Some((name, dst)) = put_away(ctx, d, &mut *drive, &holder.barcode)? {
+        crate::note!("put back  {name} in {} {}", lib.name, lib.element_name(dst));
+    }
     Ok(())
 }
 
 /// The bay drive `d` is in now, by `lib`'s inventory `inv`.
-fn bay_in(d: &DriveRow, lib: &LibraryRow, inv: &ltoarc_device::Inventory) -> Result<u16> {
+fn bay_in(d: &DriveRow, lib: &LibraryRow, inv: &Inventory) -> Result<u16> {
     crate::ctx::bay(d, inv).ok_or_else(|| anyhow!("drive {} reports no bay in {}; run `ltoarc hw scan`", d.name, lib.name))
 }
 
-/// Unload drive `d` (open as `drive`) and put its cartridge `from` back in its slot (or the
-/// first free one). Returns the element it went to.
-pub fn put_away(ctx: &Ctx, d: &DriveRow, drive: &mut dyn TapeDrive, from: &str) -> Result<i64> {
-    let lib_id = d.library_id.ok_or_else(|| anyhow!("drive {} is not in a library", d.name))?;
-    let lib = ctx.cat.library_by_id(lib_id)?.ok_or_else(|| anyhow!("library {lib_id} missing from catalog"))?;
-    ctx.snapshot(d, drive, Some(from), "unload");
-    crate::note!("unloading {from} from drive {} ...", d.name);
-    match drive.unload() {
-        Ok(()) | Err(DevError::NoMedium) => {}
-        Err(e) => return Err(e.into()),
+/// Have drive `d` (open as `drive`) unload cartridge `from`, so that the robot can take it; its
+/// statistics are recorded first. Nothing to do when the drive has let go of it already.
+fn eject(ctx: &Ctx, d: &DriveRow, drive: &mut dyn TapeDrive, from: Option<&str>) -> Result<()> {
+    match drive.readiness() {
+        Ok(Readiness::NoMedium) => return Ok(()),
+        Ok(Readiness::NotReady(_)) => {}
+        _ => ctx.snapshot(d, drive, from, "unload"),
     }
-    let _arm = ctx.leases.changer(&lib)?;
-    let mut changer = ctx.open_changer(&lib)?;
-    let inv = ctx.inventory(&lib, &mut *changer)?;
-    let bay = bay_in(d, &lib, &inv)?;
-    let held = inv.element(bay).cloned().ok_or_else(|| anyhow!("{} has no element {bay}", lib.name))?;
-    let dst = held
-        .source
-        .filter(|s| inv.element(*s).is_some_and(|e| e.kind == ElementType::Storage && !e.full))
-        .or_else(|| inv.first_empty_slot().map(|e| e.address))
-        .ok_or_else(|| anyhow!("{} has no free slot for {from}", lib.name))?;
-    let _hold = Hold::new();
-    changer.move_medium(bay, dst)?;
-    moved(ctx, from, &lib, dst as i64, &format!("unloaded from {} to {}", d.name, lib.element_name(dst as i64)))?;
-    Ok(dst as i64)
+    match drive.unload() {
+        Ok(()) | Err(DevError::NoMedium) => Ok(()),
+        Err(e) => Err(e.into()),
+    }
 }
 
-/// Swap the cartridge in drive `d` (open as `drive`) for `to`, which must be in the same
-/// library: the old one goes back to its slot (or the first free one).
+/// Take the cartridge drive `d` has let go of out of its bay: to `slot`, else to the slot it
+/// came from, else to the first free one. The robot is held and `inv` was read since. Returns
+/// the cartridge's name and the element it went to; None when the bay is empty.
+///
+/// `from` is the cartridge that should be there. When it is another one, that is said, and it
+/// is put away if the catalog knows it. One the catalog does not know is not touched, except
+/// for `tape unload` (`from` None), where the user asks for it.
+fn clear_bay(ctx: &Ctx, d: &DriveRow, lib: &LibraryRow, changer: &mut dyn Changer, inv: &Inventory, from: Option<&str>, slot: Option<u16>) -> Result<Option<(String, i64)>> {
+    let bay = bay_in(d, lib, inv)?;
+    let Some(held) = inv.element(bay).filter(|e| e.full) else { return Ok(None) };
+    let mut name = holder_of(ctx, lib, held)?.map(|v| v.barcode);
+    if let Some(from) = from {
+        let v = ctx.volume(from)?;
+        if name.is_none() && held.barcode.is_none() && v.library_id == Some(lib.id) && v.element == Some(bay as i64) {
+            // Its barcode could not be read in the drive.
+            name = Some(v.barcode);
+        }
+        match &name {
+            None => return Err(stranger(d, held)),
+            Some(n) if n != from => crate::note!("note: drive {} holds {n}, not {from}", d.name),
+            Some(_) => {}
+        }
+    }
+    let dst = slot
+        .or(held.source.filter(|s| inv.element(*s).is_some_and(|e| e.kind == ElementType::Storage && !e.full)))
+        .or_else(|| inv.first_empty_slot().map(|e| e.address))
+        .ok_or_else(|| anyhow!("{} has no free slot for {}", lib.name, name.as_deref().unwrap_or("the cartridge")))?;
+    robot_move(ctx, lib, changer, name.as_deref(), bay, dst, &format!("unloaded from {} to {}", d.name, lib.element_name(dst as i64)))?;
+    Ok(Some((name.or_else(|| held.barcode.clone()).unwrap_or_else(|| "cartridge".into()), dst as i64)))
+}
+
+/// Unload drive `d` (open as `drive`, its lease held) and put its cartridge `from` back in its
+/// slot (or the first free one). Returns what was put back, and the element it went to; None
+/// when the drive turned out to be empty.
+pub fn put_away(ctx: &Ctx, d: &DriveRow, drive: &mut dyn TapeDrive, from: &str) -> Result<Option<(String, i64)>> {
+    let lib_id = d.library_id.ok_or_else(|| anyhow!("drive {} is not in a library", d.name))?;
+    let lib = ctx.cat.library_by_id(lib_id)?.ok_or_else(|| anyhow!("library {lib_id} missing from catalog"))?;
+    crate::note!("unloading {from} from drive {} ...", d.name);
+    eject(ctx, d, drive, Some(from))?;
+    let (_arm, mut changer, inv) = ctx.hold_changer(&lib)?;
+    clear_bay(ctx, d, &lib, &mut *changer, &inv, Some(from), None)
+}
+
+/// The error of an [`exchange`] whose next cartridge is in another drive: another process
+/// loaded it since it was chosen. The catalog has it there now.
+#[derive(Debug)]
+pub struct Taken(String);
+
+impl std::fmt::Display for Taken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Taken {}
+
+/// Swap the cartridge in drive `d` (open as `drive`, its lease held) for `to`, which must be in
+/// the same library: the old one, `from`, goes back to its slot (or the first free one). Fails
+/// with [`Taken`], the drive unloaded but nothing moved, when `to` is in another drive: waiting
+/// for that one with this one held could be for ever.
 pub fn exchange(ctx: &Ctx, d: &DriveRow, drive: &mut dyn TapeDrive, from: &str, to: &str) -> Result<()> {
     let lib_id = d.library_id.ok_or_else(|| anyhow!("drive {} is not in a library, so it cannot change cartridges", d.name))?;
     let lib = ctx.cat.library_by_id(lib_id)?.ok_or_else(|| anyhow!("library {lib_id} missing from catalog"))?;
-    let next = ctx.volume(to)?;
-    if next.library_id != Some(lib_id) {
+    if ctx.volume(to)?.library_id != Some(lib_id) {
         bail!("{to} is not in {} with drive {}; move it there (cross-library spanning comes with the scheduler)", lib.name, d.name);
     }
-    ctx.snapshot(d, drive, Some(from), "unload");
     crate::note!("unloading {from} from drive {} ...", d.name);
-    match drive.unload() {
-        Ok(()) | Err(DevError::NoMedium) => {}
-        Err(e) => return Err(e.into()),
-    }
-    let arm = ctx.leases.changer(&lib)?;
-    let mut changer = ctx.open_changer(&lib)?;
-    let inv = ctx.inventory(&lib, &mut *changer)?;
+    eject(ctx, d, drive, Some(from))?;
+    let (arm, mut changer, inv) = ctx.hold_changer(&lib)?;
+    let next = ctx.volume(to)?;
+    let el = find_in(ctx, &next, &lib, &inv).ok_or_else(|| anyhow!("{to} is not in {} any more; run `ltoarc tape register`", lib.name))?;
     let bay = bay_in(d, &lib, &inv)?;
-    let held = inv.element(bay).cloned().ok_or_else(|| anyhow!("{} has no element {bay}", lib.name))?;
-    let dst = held
-        .source
-        .filter(|s| inv.element(*s).is_some_and(|e| e.kind == ElementType::Storage && !e.full))
-        .or_else(|| inv.first_empty_slot().map(|e| e.address))
-        .ok_or_else(|| anyhow!("{} has no free slot for {from}", lib.name))?;
-    let el = ctx.find_element(&next, &inv).ok_or_else(|| anyhow!("{to} is not in {} any more; run `ltoarc tape register`", lib.name))?;
-    {
-        // A stop waiting for this move ends after it: `from` back in its slot, `to` where it was.
-        let _hold = Hold::new();
-        changer.move_medium(bay, dst)?;
-        moved(ctx, from, &lib, dst as i64, &format!("unloaded from {} to {}", d.name, lib.element_name(dst as i64)))?;
+    if el.address == bay {
+        // In this very drive already.
+        drop(arm);
+        drive.load()?;
+        return settle(ctx, d, drive, to);
     }
-    crate::note!("moving {to} from {} {} to drive {} ...", lib.name, lib.element_name(el.address as i64), d.name);
-    let mut v = {
-        let _hold = Hold::new();
-        changer.move_medium(el.address, bay)?;
-        moved(ctx, to, &lib, bay as i64, &format!("loaded into {}", d.name))?
-    };
-    drop(arm);
-    match drive.wait_ready(READY_TIMEOUT) {
-        Ok(()) => {}
-        Err(DevError::NotReady(_)) => {
-            drive.load()?;
-            drive.wait_ready(READY_TIMEOUT)?;
+    if el.kind == ElementType::DataTransfer {
+        let o = drive_in_bay(ctx, &lib, &inv, el.address, to)?;
+        if next.element != Some(el.address as i64) {
+            moved(ctx, to, &lib, el.address as i64, &format!("found in drive {}", o.name))?;
         }
-        Err(e) => return Err(e.into()),
+        let who = ctx.leases.busy(&o)?.map_or(String::new(), |w| format!(", which {w} uses"));
+        return Err(Taken(format!("{to} is in drive {}{who}", o.name)).into());
     }
-    learn_generation(drive, &mut v);
-    ctx.cat.update_volume(&v)?;
-    ctx.snapshot(d, drive, Some(to), "load");
-    Ok(())
+    // A stop waiting for one of these moves ends after it: `from` back in its slot, `to` where
+    // it was.
+    clear_bay(ctx, d, &lib, &mut *changer, &inv, Some(from), None)?;
+    crate::note!("moving {to} from {} {} to drive {} ...", lib.name, lib.element_name(el.address as i64), d.name);
+    robot_move(ctx, &lib, &mut *changer, Some(to), el.address, bay, &format!("loaded into {}", d.name))?;
+    drop(arm);
+    settle(ctx, d, drive, to)
 }
 
 /// Pacing for a drive writing a media generation (None: full speed), from the configured
@@ -1444,8 +1680,8 @@ pub fn pacing(
     Ok((ltoarc_engine::plan::decide(mode, rates, source_rate), rates, from))
 }
 
-/// An attached drive that can write cartridge `bc`, in its library, and is empty or already
-/// holds it.
+/// An attached drive that can write cartridge `bc`, in its library, that no other process
+/// uses: an empty one, or the one that holds it already.
 pub fn free_writer(ctx: &Ctx, bc: &str) -> Result<Option<DriveRow>> {
     let v = ctx.volume(bc)?;
     // (Callers keep full cartridges out unless they overwrite.)
@@ -1458,13 +1694,26 @@ pub fn free_writer(ctx: &Ctx, bc: &str) -> Result<Option<DriveRow>> {
         return Ok(None);
     }
     let lib_row = ctx.cat.library_by_id(lib)?.ok_or_else(|| anyhow!("library {lib} missing"))?;
-    let inv = ctx.read_inventory(&lib_row)?;
-    // Empty, or holding this very cartridge (an unlabelled one is known by its element).
-    let at = ctx.find_element(&v, &inv).map(|e| e.address);
-    let holds = |e: &ltoarc_device::Element| !e.full || e.barcode.as_deref() == Some(bc) || at == Some(e.address);
+    let (_arm, _, inv) = ctx.hold_changer(&lib_row)?;
+    // In a drive already: that one or none.
+    let at = find_in(ctx, &ctx.volume(bc)?, &lib_row, &inv).filter(|e| e.kind == ElementType::DataTransfer).map(|e| e.address);
     for d in writers {
-        if crate::ctx::bay(&d, &inv).and_then(|e| inv.element(e)).is_some_and(holds) && ctx.leases.busy(&d)?.is_none() {
+        let Some(bay) = crate::ctx::bay(&d, &inv).and_then(|e| inv.element(e)) else { continue };
+        if at.map_or(!bay.full, |a| a == bay.address) && ctx.leases.busy(&d)?.is_none() {
             return Ok(Some(d));
+        }
+    }
+    Ok(None)
+}
+
+/// The first cartridge of `queue` that a free drive can write ([`free_writer`]; other than
+/// drive `not`), taken off the queue, and that drive, its lease taken before another process
+/// gets it.
+fn next_writer(ctx: &Ctx, queue: &mut std::collections::VecDeque<String>, not: Option<i64>) -> Result<Option<(String, DriveRow)>> {
+    for i in 0..queue.len() {
+        let Some(d) = free_writer(ctx, &queue[i]).ok().flatten().filter(|d| Some(d.id) != not) else { continue };
+        if ctx.leases.try_take(&d)? {
+            return Ok(queue.remove(i).map(|bc| (bc, d)));
         }
     }
     Ok(None)
@@ -1473,7 +1722,7 @@ pub fn free_writer(ctx: &Ctx, bc: &str) -> Result<Option<DriveRow>> {
 /// The rest of a tape set, handed out one cartridge at a time as a session's drives (lanes)
 /// fill them. A lane's next cartridge goes into its own drive when that drive can write one
 /// (the first such in set order), else into a free drive that can; cartridges no attached
-/// drive can write are skipped.
+/// drive can write are skipped. So are, while there are others, those another process uses.
 pub struct TapeSet<'c> {
     pub ctx: &'c Ctx,
     /// The drive each lane is writing with.
@@ -1482,28 +1731,42 @@ pub struct TapeSet<'c> {
     pub pool: Option<String>,
     pub mode: ltoarc_engine::plan::PaceMode,
     pub source_rate: Option<f64>,
-    /// Start each cartridge afresh instead of appending.
-    pub overwrite: bool,
+    /// Whether each cartridge is started afresh instead of appended to.
+    pub overwrite: Overwrite,
 }
 
 impl TapeSet<'_> {
     fn usable(&self, bc: &str) -> Option<VolumeRow> {
         let v = self.ctx.volume(bc).ok()?;
-        crate::ctx::usable(&v, self.overwrite).then_some(v)
+        matches!(self.overwrite.refuses(self.ctx, &v), Ok(None)).then_some(v)
     }
 
-    /// Where lane `lane` continues: (index in `rest`, a free drive to move to if not its own).
+    /// Where lane `lane` continues: (index in `rest`, the drive to move to if not its own).
     fn choose(&self, lane: usize) -> Result<Option<(usize, Option<DriveRow>)>> {
         let own = &self.drives[lane];
         for (i, bc) in self.rest.iter().enumerate() {
             let Some(v) = self.usable(bc) else { continue };
-            if v.library_id.is_some() && v.library_id == own.library_id && crate::ctx::access(own, &v) == ltoarc_device::Access::ReadWrite {
+            // (One that is in another drive stays there: see below.)
+            if v.library_id.is_some() && v.library_id == own.library_id && crate::ctx::access(own, &v) == Access::ReadWrite && self.ctx.in_drive(&v)?.is_none_or(|d| d.id == own.id) {
                 return Ok(Some((i, None)));
             }
         }
         for (i, bc) in self.rest.iter().enumerate() {
+            if self.usable(bc).is_none() {
+                continue;
+            }
             if let Some(d) = free_writer(self.ctx, bc)? {
                 return Ok(Some((i, Some(d))));
+            }
+        }
+        // One that another process uses, once it is done with it. Not with more drives held than
+        // this lane's, which is given back first: two processes could wait for each other's.
+        if self.ctx.leases.count() == 1 {
+            for (i, bc) in self.rest.iter().enumerate() {
+                let Some(v) = self.usable(bc) else { continue };
+                if let Some(d) = self.ctx.in_drive(&v)?.filter(|d| d.id != own.id && d.state == "attached" && crate::ctx::access(d, &v) == Access::ReadWrite) {
+                    return Ok(Some((i, Some(d))));
+                }
             }
         }
         Ok(None)
@@ -1516,27 +1779,48 @@ impl ltoarc_engine::backup::NextVolume for TapeSet<'_> {
     }
 
     fn next(&mut self, lane: usize, drive: &mut dyn TapeDrive, full: &VolumeRow) -> Result<ltoarc_engine::backup::Next> {
-        let (i, move_to) = self.choose(lane)?.ok_or_else(|| anyhow!("the tape set has no further cartridge"))?;
-        let to = self.rest.remove(i).expect("chosen index");
-        crate::note!("{} is full; continuing on {to}", full.barcode);
-        let new_drive = match move_to {
-            None => {
-                exchange(self.ctx, &self.drives[lane], drive, &full.barcode, &to)?;
-                None
+        let mut held = full.barcode.clone();
+        // The drive the lane has moved to, if it has.
+        let mut new_drive: Option<Box<dyn TapeDrive>> = None;
+        let volume = loop {
+            let (i, move_to) = self.choose(lane)?.ok_or_else(|| anyhow!("the tape set has no further cartridge"))?;
+            let to = self.rest[i].clone();
+            crate::note!("{held} is full; continuing on {to}");
+            let now: &mut dyn TapeDrive = match &mut new_drive {
+                Some(d) => &mut **d,
+                None => &mut *drive,
+            };
+            match move_to {
+                None => match exchange(self.ctx, &self.drives[lane], now, &held, &to) {
+                    Err(e) if e.is::<Taken>() => {
+                        // The catalog has it in that drive now, so it is not chosen again.
+                        crate::note!("{e}");
+                        continue;
+                    }
+                    r => r?,
+                },
+                Some(d2) => {
+                    // Its lease now if it can be had, and not after the minute that putting this
+                    // lane's cartridge away takes; else wait for it, with this lane's given back.
+                    self.ctx.leases.try_take(&d2)?;
+                    put_away(self.ctx, &self.drives[lane], now, &held)?;
+                    self.ctx.leases.release(&self.drives[lane]);
+                    let (d2, dr) = load_rw(self.ctx, &to, Some(&d2.name))?;
+                    crate::note!("continuing in drive {}", d2.name);
+                    self.drives[lane] = d2;
+                    new_drive = Some(dr);
+                }
             }
-            Some(d2) => {
-                put_away(self.ctx, &self.drives[lane], drive, &full.barcode)?;
-                self.ctx.leases.release(&self.drives[lane]);
-                let (d2, mut dr) = load_rw(self.ctx, &to, Some(&d2.name))?;
-                crate::note!("continuing in drive {}", d2.name);
-                ready_for_append(self.ctx, &d2, &mut *dr, &to, self.pool.clone(), self.overwrite)?;
-                self.drives[lane] = d2;
-                Some(dr)
+            self.rest.remove(i);
+            // (Another process may have filled it, or written to it, while this one waited.)
+            if self.usable(&to).is_some() {
+                let now: &mut dyn TapeDrive = match &mut new_drive {
+                    Some(d) => &mut **d,
+                    None => &mut *drive,
+                };
+                break ready_for_append(self.ctx, &self.drives[lane], now, &to, self.pool.clone(), &self.overwrite)?;
             }
-        };
-        let volume = match &new_drive {
-            Some(_) => self.ctx.volume(&to)?,
-            None => ready_for_append(self.ctx, &self.drives[lane], drive, &to, self.pool.clone(), self.overwrite)?,
+            held = to;
         };
         let generation = volume.generation.clone().unwrap_or_default();
         let share = self.source_rate.map(|r| r / self.drives.len() as f64);
@@ -1556,6 +1840,7 @@ fn rescan(ctx: &Ctx, library: Option<&str>, yes: bool) -> Result<()> {
     }
     for l in libs {
         println!("re-scanning {} ...", l.name);
+        let _arm = ctx.leases.changer(&l)?;
         ctx.open_changer(&l)?.rescan()?;
     }
     register(ctx, library)
@@ -1571,30 +1856,24 @@ pub fn clean_drive(ctx: &Ctx, d: &DriveRow, with: Option<&str>) -> Result<()> {
     let inv = ctx.read_inventory(&lib)?;
     let bay = bay_in(d, &lib, &inv)?;
     if let Some(held) = inv.element(bay).filter(|e| e.full) {
-        let holder = match &held.barcode {
-            Some(b) => Some(b.clone()),
-            None => ctx.cat.unlabelled_at(lib.id, bay as i64)?.map(|v| v.barcode),
-        };
-        let holder = holder.ok_or_else(|| anyhow!("drive {} holds a cartridge this catalog does not know; unload it first", d.name))?;
-        put_away(ctx, d, &mut *drive, &holder)?;
+        let holder = holder_of(ctx, &lib, held)?.ok_or_else(|| stranger(d, held))?;
+        put_away(ctx, d, &mut *drive, &holder.barcode)?;
     }
-    let inv = ctx.read_inventory(&lib)?;
-    let cleaners: Vec<VolumeRow> = ctx.cat.volumes()?.into_iter().filter(|v| v.kind == "cleaning" && v.library_id == Some(lib.id)).collect();
-    let pick = cleaners
-        .iter()
-        .filter(|v| with.is_none_or(|w| v.barcode.eq_ignore_ascii_case(w)))
-        .find_map(|v| ctx.find_element(v, &inv).filter(|e| e.kind != ElementType::DataTransfer).map(|e| (v.clone(), e)));
-    let (cv, from) = pick.ok_or_else(|| match with {
-        Some(w) => anyhow!("cleaning cartridge {w} is not in a slot of {}", lib.name),
-        None => anyhow!("{} has no cleaning cartridge in a slot", lib.name),
-    })?;
-    crate::note!("cleaning drive {} with {} from {} ...", d.name, cv.barcode, lib.element_name(from.address as i64));
-    {
-        let _arm = ctx.leases.changer(&lib)?;
-        let _hold = Hold::new();
-        ctx.open_changer(&lib)?.move_medium(from.address, bay)?;
-        moved(ctx, &cv.barcode, &lib, bay as i64, &format!("loaded into {} to clean it", d.name))?;
-    }
+    let cv = {
+        let (_arm, mut changer, inv) = ctx.hold_changer(&lib)?;
+        let cleaners: Vec<VolumeRow> = ctx.cat.volumes()?.into_iter().filter(|v| v.kind == "cleaning" && v.library_id == Some(lib.id)).collect();
+        let pick = cleaners
+            .iter()
+            .filter(|v| with.is_none_or(|w| v.barcode.eq_ignore_ascii_case(w)))
+            .find_map(|v| ctx.find_element(v, &inv).filter(|e| e.kind != ElementType::DataTransfer).map(|e| (v.clone(), e)));
+        let (cv, from) = pick.ok_or_else(|| match with {
+            Some(w) => anyhow!("cleaning cartridge {w} is not in a slot of {}", lib.name),
+            None => anyhow!("{} has no cleaning cartridge in a slot", lib.name),
+        })?;
+        crate::note!("cleaning drive {} with {} from {} ...", d.name, cv.barcode, lib.element_name(from.address as i64));
+        robot_move(ctx, &lib, &mut *changer, Some(&cv.barcode), from.address, bay, &format!("loaded into {} to clean it", d.name))?;
+        cv
+    };
     // The drive cleans on its own and unthreads the cartridge when done.
     let started = std::time::Instant::now();
     loop {
@@ -1606,16 +1885,14 @@ pub fn clean_drive(ctx: &Ctx, d: &DriveRow, with: Option<&str>) -> Result<()> {
         }
     }
     let _ = drive.unload();
-    {
-        let _arm = ctx.leases.changer(&lib)?;
-        let _hold = Hold::new();
-        ctx.open_changer(&lib)?.move_medium(bay, from.address)?;
-        moved(ctx, &cv.barcode, &lib, from.address as i64, &format!("back in {}", lib.element_name(from.address as i64)))?;
-    }
-    let cv = ctx.volume(&cv.barcode)?;
+    let back = {
+        let (_arm, mut changer, inv) = ctx.hold_changer(&lib)?;
+        clear_bay(ctx, d, &lib, &mut *changer, &inv, Some(&cv.barcode), None)?
+    };
+    let (_, back) = back.ok_or_else(|| anyhow!("{} is not in drive {} any more", cv.barcode, d.name))?;
     ctx.cat.log_event("clean", &d.name, &format!("cleaned with {} in {:.0} s", cv.barcode, started.elapsed().as_secs_f64()))?;
     ctx.snapshot(d, &mut *drive, None, "clean");
-    crate::note!("drive {} cleaned; {} back in {}", d.name, cv.barcode, lib.element_name(from.address as i64));
+    crate::note!("drive {} cleaned; {} back in {}", d.name, cv.barcode, lib.element_name(back));
     Ok(())
 }
 
@@ -1692,5 +1969,118 @@ mod tests {
         assert!(names(&all, "DC1002L7..").unwrap_err().to_string().contains("not a registered"));
         // A list still joins separate runs.
         assert_eq!(names(&all, "DC1001..,DC8001..").unwrap(), ["DC1001L7", "DC8001L7", "DC8002L7"]);
+    }
+
+    /// A simulated library with two LTO-8 drives, two cartridges without barcode (BARE1 in
+    /// slot 1, BARE2 in slot 2) and one with (DC8001L8 in slot 3).
+    fn library(dir: &std::path::Path) -> Ctx {
+        use ltoarc_device::sim::{DriveSpec, LibrarySpec, SimWorld, TapeSpec, WorldSpec};
+        let tape = |barcode: Option<&str>| TapeSpec {
+            barcode: barcode.map(str::to_string),
+            cartridge: Generation::Lto8,
+            kind: ltoarc_device::MediaKind::Data,
+            capacity: Some(64 << 20),
+            slot: None,
+        };
+        let lib = LibrarySpec {
+            name: "lib1".into(),
+            slots: 5,
+            ie_slots: 0,
+            drives: vec![DriveSpec::new(Generation::Lto8), DriveSpec::new(Generation::Lto8)],
+            tapes: vec![tape(None), tape(None), tape(Some("DC8001L8"))],
+        };
+        let world = dir.join("world");
+        SimWorld::create(&world, &WorldSpec { libraries: vec![lib], standalone: Vec::new() }).unwrap();
+        let cfg = dir.join("config.toml");
+        std::fs::write(&cfg, "").unwrap();
+        let ctx = Ctx::open(Some(dir.join("cat.db")), Some(cfg), vec![world], true, &[]).unwrap();
+        crate::hw::run(&ctx, crate::hw::HwCmd::Scan).unwrap();
+        register(&ctx, None).unwrap();
+        for (slot, name) in [("1", "BARE1"), ("2", "BARE2")] {
+            register_unlabelled(&ctx, None, slot, name, Some("LTO-8")).unwrap();
+        }
+        ctx
+    }
+
+    fn at(ctx: &Ctx, bc: &str) -> String {
+        ctx.location(&ctx.volume(bc).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn exchange_goes_by_what_the_library_shows() {
+        let _one = crate::hold::ONE_AT_A_TIME.lock();
+        let t = tempfile::tempdir().unwrap();
+        let ctx = library(t.path());
+        let lib = ctx.library("lib1").unwrap();
+        let (d1, mut one) = load(&ctx, "BARE1", Some("lto8-1")).unwrap();
+        let (d2, mut two) = load(&ctx, "BARE2", Some("lto8-2")).unwrap();
+        // The next cartridge is in the other drive: said, and nothing moved.
+        let e = exchange(&ctx, &d1, &mut *one, "BARE1", "BARE2").unwrap_err();
+        assert!(e.is::<Taken>() && e.to_string() == "BARE2 is in drive lto8-2", "{e:#}");
+        assert_eq!((at(&ctx, "BARE1").as_str(), at(&ctx, "BARE2").as_str()), ("lib1 (drive lto8-1)", "lib1 (drive lto8-2)"));
+        // Another cartridge than the one thought to be there: put away under its own name.
+        exchange(&ctx, &d2, &mut *two, "DC8001L8", "DC8001L8").unwrap();
+        assert_eq!((at(&ctx, "BARE2").as_str(), at(&ctx, "DC8001L8").as_str()), ("lib1 slot 2", "lib1 (drive lto8-2)"));
+        // An empty drive: nothing to put back.
+        assert_eq!(put_away(&ctx, &d1, &mut *one, "BARE1").unwrap(), Some(("BARE1".to_string(), lib.slot_address(1).unwrap())));
+        assert_eq!(put_away(&ctx, &d1, &mut *one, "BARE1").unwrap(), None);
+        exchange(&ctx, &d1, &mut *one, "BARE1", "BARE2").unwrap();
+        assert_eq!((at(&ctx, "BARE1").as_str(), at(&ctx, "BARE2").as_str()), ("lib1 slot 1", "lib1 (drive lto8-1)"));
+        // One the catalog does not know stays where it is.
+        ctx.cat.delete_volume(ctx.volume("BARE2").unwrap().id).unwrap();
+        let e = exchange(&ctx, &d1, &mut *one, "DC8001L8", "BARE1").unwrap_err();
+        assert!(e.to_string().starts_with("drive lto8-1 holds a cartridge which this catalog does not know"), "{e:#}");
+        assert_eq!(at(&ctx, "BARE1"), "lib1 slot 1");
+        // Of a set, a free drive takes only a cartridge that is in no other one.
+        assert_eq!(free_writer(&ctx, "DC8001L8").unwrap().unwrap().name, "lto8-2");
+        assert!(free_writer(&ctx, "BARE1").unwrap().is_none());
+        unload(&ctx, Some("lto8-1"), None).unwrap();
+        assert_eq!(free_writer(&ctx, "BARE1").unwrap().unwrap().name, "lto8-1");
+    }
+
+    /// A robot that says it failed, after putting the cartridge in `ends` (None: not moving it).
+    struct Clumsy {
+        robot: Box<dyn Changer>,
+        ends: Option<u16>,
+    }
+
+    impl Changer for Clumsy {
+        fn info(&self) -> &ltoarc_device::ChangerInfo {
+            self.robot.info()
+        }
+        fn inventory(&mut self) -> ltoarc_device::Result<Inventory> {
+            self.robot.inventory()
+        }
+        fn move_medium(&mut self, src: u16, _dst: u16) -> ltoarc_device::Result<()> {
+            if let Some(e) = self.ends {
+                self.robot.move_medium(src, e)?;
+            }
+            Err(DevError::Invalid("gripper error".into()))
+        }
+        fn rescan(&mut self) -> ltoarc_device::Result<()> {
+            self.robot.rescan()
+        }
+    }
+
+    #[test]
+    fn a_failed_move_leaves_the_catalog_right() {
+        let _one = crate::hold::ONE_AT_A_TIME.lock();
+        let t = tempfile::tempdir().unwrap();
+        let ctx = library(t.path());
+        let lib = ctx.library("lib1").unwrap();
+        let slot = |n: i64| lib.slot_address(n).unwrap() as u16;
+        let fail = |bc: &str, from: i64, to: i64, ends: Option<i64>| {
+            let (_arm, robot, _) = ctx.hold_changer(&lib).unwrap();
+            let mut c = Clumsy { robot, ends: ends.map(slot) };
+            let e = robot_move(&ctx, &lib, &mut c, Some(bc), slot(from), slot(to), "moved").unwrap_err();
+            assert!(format!("{e:#}").contains("gripper error"), "{e:#}");
+            at(&ctx, bc)
+        };
+        // Not moved, moved all the same, and put down elsewhere; without a barcode and with one.
+        assert_eq!(fail("BARE1", 1, 4, None), "lib1 slot 1");
+        assert_eq!(fail("BARE1", 1, 4, Some(4)), "lib1 slot 4");
+        assert_eq!(fail("BARE1", 4, 1, Some(5)), "lib1 slot 5");
+        assert_eq!(fail("DC8001L8", 3, 1, Some(4)), "lib1 slot 4");
+        assert_eq!(at(&ctx, "BARE2"), "lib1 slot 2");
     }
 }

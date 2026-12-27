@@ -88,7 +88,7 @@ fn read_range(path: &[u8], offset: u64, len: u64) -> std::io::Result<Vec<u8>> {
 
 /// Write copy `to_copy` of session `session_id` from the source files, starting on the
 /// cartridge in `dest` and continuing on those `next` supplies. The record layout follows
-/// the session's lowest existing copy.
+/// the session's lowest copy that holds all of its data.
 pub fn copy_from_source(
     cat: &Catalog,
     session_id: i64,
@@ -105,7 +105,16 @@ pub fn copy_from_source(
     if svs.iter().any(|sv| sv.copy == to_copy) {
         bail!("session {} already has a copy {to_copy}", session.uuid);
     }
-    let layout = svs.iter().map(|sv| sv.copy).min().ok_or_else(|| anyhow!("session {} is on no cartridge", session.uuid))?;
+    let mut copies: Vec<i64> = svs.iter().map(|sv| sv.copy).collect();
+    copies.dedup();
+    let mut layout = *copies.first().ok_or_else(|| anyhow!("session {} is on no cartridge", session.uuid))?;
+    // (A copy that was cut short, or that lost a cartridge, does not say where everything goes.)
+    for c in copies {
+        if cat.whole_copy(session_id, c)? {
+            layout = c;
+            break;
+        }
+    }
     let wrapped = session.encryption.as_deref().map(crypt::from_json).transpose()?;
     let (dek, kek) = match &wrapped {
         Some(w) => {
@@ -176,8 +185,8 @@ pub fn copy_from_source(
         full: false,
         truncated: false,
         copying: true,
-        // Fresh seals under the session's key, in a nonce space of this copy's own.
-        sealer: dek.as_ref().map(|k| Sealer::for_copy(k, to_copy as u8)),
+        renumbered: None,
+        sealer: dek.as_ref().map(Sealer::again),
         dir_ids: HashMap::new(),
         writeback: Vec::new(),
         report: Report::default(),
@@ -201,8 +210,16 @@ pub fn copy_from_source(
         *chunks_left.entry(c.object_id).or_default() += 1;
     }
     let by_id: HashMap<i64, &ObjectRow> = objects.iter().map(|o| (o.id, o)).collect();
+    // What the session alone had, and lost with a cartridge: nothing says any more how its data
+    // was cut into records.
+    if cat.lost_data(session_id)? {
+        let unheld: std::collections::HashSet<i64> = cat.unheld_files(session_id, &[])?.into_iter().collect();
+        for o in objects.iter().filter(|o| o.data_from.is_none() && (o.status == "lost" || unheld.contains(&o.id))) {
+            report.errors.push(format!("{}: its data was on a cartridge overwritten or forgotten since; back it up again", String::from_utf8_lossy(&paths[&o.path_id])));
+        }
+    }
     let level = fo.zstd_level.unwrap_or(3);
-    cat.begin()?;
+    let staging = cat.stage()?;
     let result = std::thread::scope(|s| -> Result<WriterStats> {
         let writer = s.spawn(|| ring.write_to(&drives[0]));
         let run = (|| -> Result<()> {
@@ -301,7 +318,7 @@ pub fn copy_from_source(
                             good.push(false);
                             failed.insert(first.object_id);
                             // The copy holds all of a file or none of it.
-                            cat.drop_placements(first.object_id, to_copy)?;
+                            cat.drop_placements(first.object_id, seq.recorded_copy(0))?;
                             Vec::new()
                         }
                     }
@@ -407,19 +424,12 @@ pub fn copy_from_source(
         run?;
         wr
     });
-    match result {
-        Ok(mut w) => {
-            w.drive = seq.lanes[0].motion;
-            report.writer = w;
-            report.volumes = std::mem::take(&mut seq.report.volumes);
-            report.warnings = std::mem::take(&mut seq.report.warnings);
-            Ok(report)
-        }
-        Err(e) => {
-            if cat.in_transaction() {
-                let _ = cat.rollback();
-            }
-            Err(e)
-        }
-    }
+    drop(staging);
+    let mut w = result?;
+    w.drive = seq.lanes[0].motion;
+    report.writer = w;
+    report.copy = seq.recorded_copy(0);
+    report.volumes = std::mem::take(&mut seq.report.volumes);
+    report.warnings = std::mem::take(&mut seq.report.warnings);
+    Ok(report)
 }

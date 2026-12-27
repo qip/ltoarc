@@ -211,13 +211,14 @@ key. The cipher is ChaCha20-Poly1305 (RFC 8439): 32-byte key, 12-byte nonce, 16-
   where `wrapped` = nonce (random) ‖ ciphertext of the data key ‖ tag, with associated data
   `"ltoarc data key"`. The same wrapped key is repeated on every volume of the session.
 - **Records:** every other record body is sealed with the data key and has flag bit1 set:
-  body = nonce ‖ ciphertext ‖ tag, where the nonce is a 4-byte big-endian prefix (0 for the
-  records a session is written with; the copy number for a later copy sealed again from the
-  source files) then a big-endian u64 counter starting at 0 (so no nonce repeats under one
-  data key), and the
-  associated data is the record type as u16 little-endian. The ciphertext holds the whole
-  plain body (for CHUNK, the 72-byte header too), compressed first when bit0 is set. Block
-  and record headers stay in the clear, so positioning, resync and scans work unchanged.
+  body = nonce ‖ ciphertext ‖ tag, where the nonce is a big-endian 96-bit number that goes up
+  by one with each body: from 0 for the records a session is written with, and from a random
+  number for a later copy sealed again from the source files (so no nonce repeats under one
+  data key; earlier versions began such a copy at its number times 2^64). Readers take each
+  nonce as it stands. The associated data is the record type as u16 little-endian. The
+  ciphertext holds the whole plain body (for CHUNK, the 72-byte header too), compressed first
+  when bit0 is set. Block and record headers stay in the clear, so positioning, resync and
+  scans work unchanged.
 - **Volume catalog:** a CATALOG record of an encrypted volume has flag bit1 set and its body
   is: u16 LE length n, n bytes of CBOR wrapped key (as above, a fresh data key), then that data
   key's seal (counter 0, associated data `20 00`) of the zstd-compressed database.
@@ -306,7 +307,9 @@ is appended (`ltoarc tape recover`, or automatically before a backup):
 2. Otherwise locate to the start object and read records to end of data. Files with FILE_END
    are complete; files still open where the stream stops are marked `truncated` with the bytes
    that reached the tape. A record cut by the crash is ignored. The session is `partial`
-   unless its SESSION_END made it.
+   unless its SESSION_END made it. When the cut stream is another copy of a session the
+   catalog has already, only the places of its chunks are added: the session and its files stay
+   as they are.
 3. If the object just before end of data is not a filemark, write one (this ends the cut
    session stream, or a cut catalog stream, which is then simply superseded).
 4. Append a new volume catalog and filemark, and mark the volume clean.

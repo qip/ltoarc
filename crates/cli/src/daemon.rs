@@ -8,25 +8,30 @@
 //! SIGTERM or `stop` it lets running jobs finish, then exits. With `web` set it also serves
 //! the web interface (crate::web), whose tasks (restores, verifies, ...) it runs and
 //! records alongside the job runs.
+//!
+//! A catalog that is locked or fails, or a job that cannot be started, does not end the
+//! scheduler: ended runs are kept until they are recorded.
 
 use std::collections::{HashMap, VecDeque};
 use std::ffi::OsString;
 use std::io::{BufRead, BufReader, Write};
-use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Context as _, Result};
 use chrono::{DateTime, Local};
 use clap::Subcommand;
+use ltoarc_catalog::private;
 
 use crate::ctx::Ctx;
 use crate::jobs::{self, JobsFile};
+use crate::notify::{self, NotifyCfg};
+use crate::outcome::Ended;
 
 #[derive(Subcommand)]
 pub enum DaemonCmd {
@@ -100,12 +105,35 @@ pub(crate) struct Task {
     pub log: PathBuf,
 }
 
+/// A run that has ended, to be recorded in the catalog as soon as that can be written to.
+pub(crate) struct Unrecorded {
+    /// The job, or what the task was.
+    pub name: String,
+    /// A task's job_runs row. A job writes its own, which is found by its log.
+    pub run_id: Option<i64>,
+    pub log: PathBuf,
+    pub status: &'static str,
+    pub summary: String,
+    /// That it could not be recorded has been said.
+    pub said: bool,
+}
+
+/// How long the scheduler and the web interface wait for another process's transaction. Moving
+/// a large session into the catalog can take minutes; they have more to do than to wait for it.
+pub(crate) const CATALOG_WAIT: Duration = Duration::from_secs(30);
+
+/// How long a stop waits for a catalog that ended runs cannot be recorded in.
+const RECORD_AT_STOP: Duration = Duration::from_secs(60);
+
 #[derive(Default)]
 pub(crate) struct Shared {
     pub jobs: JobsFile,
     pub queue: VecDeque<String>,
     pub running: HashMap<String, Running>,
     pub tasks: Vec<Task>,
+    /// Tasks being started: recorded already perhaps, and not in `tasks` yet.
+    pub starting: usize,
+    pub unrecorded: Vec<Unrecorded>,
     pub next: HashMap<String, DateTime<Local>>,
     pub stopping: bool,
     pub reload: bool,
@@ -134,9 +162,9 @@ fn latest_log(dir: &Path) -> Option<PathBuf> {
 /// stopped with everything it started, and a Ctrl-C meant for the daemon does not reach it).
 pub(crate) fn spawn_ltoarc(exe: &Path, child_args: &[OsString], args: &[OsString], log: &Path, env: &[(&str, &OsString)]) -> Result<Child> {
     if let Some(dir) = log.parent() {
-        std::fs::create_dir_all(dir)?;
+        private::dir(dir).with_context(|| format!("creating {}", dir.display()))?;
     }
-    let out = std::fs::File::create(log).with_context(|| format!("creating {}", log.display()))?;
+    let out = private::file(log).with_context(|| format!("creating {}", log.display()))?;
     let err = out.try_clone()?;
     let mut cmd = Command::new(exe);
     cmd.args(child_args).args(args).env("LTOARC_LOG", log).stdin(Stdio::null()).stdout(out).stderr(err).process_group(0);
@@ -154,18 +182,69 @@ pub(crate) fn terminate(child: &Child) {
     }
 }
 
-/// The line of a log that says how it ended: an error, else the result line of a backup or
-/// restore, else the last line that is not a drive report or about putting cartridges back.
+/// The line of a log that says how it ended: an error or what is missing, else the result
+/// line of a backup or restore, else the last line that is not a drive report or about putting
+/// cartridges back.
 fn summary_of(log: &Path) -> String {
     let text = std::fs::read_to_string(log).unwrap_or_default();
     let lines: Vec<&str> = text.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
     let last = |f: &dyn Fn(&str) -> bool| lines.iter().rev().find(|l| f(l)).copied();
-    last(&|l| l.starts_with("error"))
+    last(&|l| l.starts_with("error") || l.starts_with("incomplete: "))
         .or_else(|| last(&|l| l.starts_with("session ") || l.starts_with("restored ")))
         .or_else(|| last(&|l| !["drive ", "dest ", "source ", "unloading ", "put back "].iter().any(|p| l.starts_with(p))))
         .or_else(|| lines.last().copied())
         .map(|l| l.chars().take(200).collect())
         .unwrap_or_default()
+}
+
+/// Record the end of a run. Returns why it failed when the job had recorded nothing at all, not
+/// even its start (it could not run, or not write to the catalog): then nobody has been told.
+fn record(cat: &ltoarc_catalog::Catalog, u: &Unrecorded) -> Result<Option<String>> {
+    if let Some(id) = u.run_id {
+        cat.end_job_run(id, u.status, &u.summary)?;
+        return Ok(None);
+    }
+    let log = u.log.to_string_lossy();
+    match cat.job_runs(&u.name, 20)?.into_iter().find(|r| r.log.as_deref() == Some(&*log)) {
+        // Stopped or killed before it could record its end.
+        Some(r) if r.status == "running" => cat.end_job_run(r.id, "failed", &u.summary)?,
+        None if u.status != "ok" => {
+            let run = u.log.file_stem().unwrap_or_default().to_string_lossy();
+            let id = cat.start_job_run(&u.name, &run, Some(&log))?;
+            let why = Some(summary_of(&u.log)).filter(|s| !s.is_empty()).unwrap_or_else(|| u.summary.clone());
+            cat.end_job_run(id, u.status, &why)?;
+            return Ok(Some(why));
+        }
+        _ => {}
+    }
+    Ok(None)
+}
+
+/// Record the ends of runs, and send the notification of a job that did not end well and could
+/// not do it itself. Returns those still to be recorded: after one that fails, the others wait for the
+/// next time too, since a locked catalog takes half a minute to say so.
+fn record_all(cat: &ltoarc_catalog::Catalog, ended: Vec<Unrecorded>, notify: &NotifyCfg) -> Vec<Unrecorded> {
+    let tell = |u: &Unrecorded, why: &str| notify::send(notify, u.status, &u.name, &format!("ltoarc {}: {}", u.name, u.status), why);
+    let mut ended = ended.into_iter();
+    while let Some(mut u) = ended.next() {
+        match record(cat, &u) {
+            Ok(_) if u.said => println!("ltoarcd: recorded the end of {}", u.name),
+            Ok(Some(why)) => tell(&u, &why),
+            Ok(None) => {}
+            Err(e) => {
+                if !u.said {
+                    eprintln!("ltoarcd: could not record the end of {}, trying again until it works: {e:#}", u.name);
+                    // (It may be long until the catalog can be written to.)
+                    if u.run_id.is_none() && u.status == "failed" {
+                        tell(&u, &u.summary);
+                    }
+                }
+                u.said = true;
+                return ended.chain([u]).collect();
+            }
+        }
+    }
+    Vec::new()
 }
 
 fn answer(line: &str, sh: &Mutex<Shared>, cat: &ltoarc_catalog::Catalog, jobs_path: Option<&Path>, state: &Path) -> String {
@@ -260,9 +339,9 @@ pub(crate) fn web_token(state: &Path) -> Result<String> {
             return Ok(t.trim().to_string());
         }
     }
-    std::fs::create_dir_all(state)?;
+    private::dir(state)?;
     let t = format!("{}{}", uuid::Uuid::new_v4().simple(), uuid::Uuid::new_v4().simple());
-    let mut f = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&p).with_context(|| format!("creating {}", p.display()))?;
+    let mut f = private::file(&p).with_context(|| format!("creating {}", p.display()))?;
     f.write_all(t.as_bytes())?;
     Ok(t)
 }
@@ -274,8 +353,9 @@ pub fn serve(ctx: &Ctx, jobs_path: Option<&Path>, web: Option<String>) -> Result
     let state = state_dir(&jobs);
     let parallel = jobs.daemon.parallel.unwrap_or(2).max(1);
     let web = web.or_else(|| jobs.daemon.web.clone());
-    std::fs::create_dir_all(state.join("logs"))?;
+    private::dir(&state.join("logs"))?;
     if let Some(dir) = sock.parent() {
+        // (Open to the group, like the socket.)
         std::fs::create_dir_all(dir)?;
     }
     if sock.exists() {
@@ -298,6 +378,7 @@ pub fn serve(ctx: &Ctx, jobs_path: Option<&Path>, web: Option<String>) -> Result
         let (shared, catalog_path, jobs_path, state) = (shared.clone(), ctx.catalog_path.clone(), jobs_path.map(Path::to_path_buf), state.clone());
         std::thread::spawn(move || {
             let Ok(cat) = ltoarc_catalog::Catalog::open(&catalog_path) else { return };
+            let _ = cat.wait_at_most(CATALOG_WAIT);
             for conn in listener.incoming().flatten() {
                 let mut line = String::new();
                 let mut r = BufReader::new(&conn);
@@ -309,6 +390,7 @@ pub fn serve(ctx: &Ctx, jobs_path: Option<&Path>, web: Option<String>) -> Result
             }
         });
     }
+    ctx.cat.wait_at_most(CATALOG_WAIT)?;
     let exe = std::env::current_exe()?.with_file_name("ltoarc");
     if let Some(addr) = &web {
         let w = crate::web::Web {
@@ -325,6 +407,8 @@ pub fn serve(ctx: &Ctx, jobs_path: Option<&Path>, web: Option<String>) -> Result
         println!("ltoarcd: web interface on http://{bound}/ (`ltoarc daemon url` prints the login link)");
         shared.lock().unwrap().web = Some(bound);
     }
+    // When a stop had nothing left to wait for but the catalog.
+    let mut idle_since: Option<Instant> = None;
     loop {
         let mut sh = shared.lock().unwrap();
         if TERMINATE.load(Ordering::SeqCst) && !sh.stopping {
@@ -336,31 +420,42 @@ pub fn serve(ctx: &Ctx, jobs_path: Option<&Path>, web: Option<String>) -> Result
             println!("ltoarcd: reloaded the jobs file");
         }
         // Finished runs.
-        let done: Vec<String> = sh.running.iter_mut().filter_map(|(n, r)| matches!(r.child.try_wait(), Ok(Some(_))).then(|| n.clone())).collect();
-        for name in done {
-            let mut r = sh.running.remove(&name).expect("listed");
-            let st = r.child.wait()?;
-            println!("ltoarcd: {name} finished ({}); log {}", if st.success() { "ok".to_string() } else { st.to_string() }, r.log.display());
-            // A run stopped or killed before it could record its end.
-            let log = r.log.to_string_lossy();
-            if let Some(run) = ctx.cat.job_runs(&name, 5)?.into_iter().find(|x| x.status == "running" && x.log.as_deref() == Some(&*log)) {
-                let why = if st.signal().is_some() { format!("stopped ({st})") } else { format!("ended without a result ({st})") };
-                ctx.cat.end_job_run(run.id, "failed", &why)?;
-            }
+        let done: Vec<(String, std::io::Result<ExitStatus>)> =
+            sh.running.iter_mut().filter_map(|(n, r)| r.child.try_wait().transpose().map(|st| (n.clone(), st))).collect();
+        for (name, st) in done {
+            let r = sh.running.remove(&name).expect("listed");
+            let (status, summary) = match st {
+                Ok(st) => {
+                    println!("ltoarcd: {name} finished ({}); log {}", match Ended::of(&st) { Ended::Failed => st.to_string(), e => e.as_str().into() }, r.log.display());
+                    // (For a run stopped or killed before it could record its end.)
+                    let why = if st.signal().is_some() { format!("stopped ({st})") } else { format!("ended without a result ({st})") };
+                    (Ended::of(&st).as_str(), why)
+                }
+                Err(e) => {
+                    eprintln!("ltoarcd: lost track of {name}: {e}; log {}", r.log.display());
+                    ("failed", format!("lost track of it: {e}"))
+                }
+            };
+            sh.unrecorded.push(Unrecorded { name, run_id: None, log: r.log, status, summary, said: false });
         }
         // Finished tasks.
         let mut i = 0;
         while i < sh.tasks.len() {
             match sh.tasks[i].child.try_wait() {
+                Ok(None) => i += 1,
                 Ok(Some(st)) => {
                     let t = sh.tasks.remove(i);
-                    let status = if st.success() { "ok" } else { "failed" };
-                    if let Err(e) = ctx.cat.end_job_run(t.run_id, status, &summary_of(&t.log)) {
-                        eprintln!("ltoarcd: recording the end of task {}: {e:#}", t.title);
-                    }
+                    let status = Ended::of(&st).as_str();
                     println!("ltoarcd: task {} finished ({status}); log {}", t.title, t.log.display());
+                    let summary = summary_of(&t.log);
+                    sh.unrecorded.push(Unrecorded { name: format!("task {}", t.title), run_id: Some(t.run_id), log: t.log, status, summary, said: false });
                 }
-                _ => i += 1,
+                Err(e) => {
+                    let t = sh.tasks.remove(i);
+                    eprintln!("ltoarcd: lost track of task {}: {e}; log {}", t.title, t.log.display());
+                    let summary = format!("lost track of it: {e}");
+                    sh.unrecorded.push(Unrecorded { name: format!("task {}", t.title), run_id: Some(t.run_id), log: t.log, status: "failed", summary, said: false });
+                }
             }
         }
         // Due runs.
@@ -380,16 +475,37 @@ pub fn serve(ctx: &Ctx, jobs_path: Option<&Path>, web: Option<String>) -> Result
             let name = sh.queue.remove(pos).expect("position");
             let log = state.join("logs").join(&name).join(format!("{}.log", Local::now().format("%Y%m%dT%H%M%S")));
             let args: Vec<OsString> = vec!["job".into(), "run".into(), name.clone().into()];
-            let child = spawn_ltoarc(&exe, &ctx.child_args, &args, &log, &[]).with_context(|| format!("starting job {name}"))?;
-            println!("ltoarcd: started {name} (pid {}); log {}", child.id(), log.display());
-            sh.running.insert(name, Running { child, since: Local::now(), log });
+            match spawn_ltoarc(&exe, &ctx.child_args, &args, &log, &[]) {
+                Ok(child) => {
+                    println!("ltoarcd: started {name} (pid {}); log {}", child.id(), log.display());
+                    sh.running.insert(name, Running { child, since: Local::now(), log });
+                }
+                // Tried again when it is due again.
+                Err(e) => {
+                    eprintln!("ltoarcd: could not start {name}: {e:#}");
+                    sh.unrecorded.push(Unrecorded { name, run_id: None, log, status: "failed", summary: format!("could not start: {e:#}"), said: false });
+                }
+            }
         }
-        if sh.stopping && sh.running.is_empty() && sh.tasks.is_empty() {
-            println!("ltoarcd: stopped");
-            let _ = std::fs::remove_file(&sock);
-            return Ok(());
-        }
+        let idle = sh.stopping && sh.running.is_empty() && sh.tasks.is_empty() && sh.starting == 0;
+        let ended = std::mem::take(&mut sh.unrecorded);
+        let notify = sh.jobs.notify.clone();
+        // The catalog can be busy for a while, and a notification takes its time: the socket
+        // and the web interface do not wait for them.
         drop(sh);
+        let left = record_all(&ctx.cat, ended, &notify);
+        if idle {
+            let since = *idle_since.get_or_insert_with(Instant::now);
+            if left.is_empty() || since.elapsed() > RECORD_AT_STOP {
+                if !left.is_empty() {
+                    eprintln!("ltoarcd: gave up recording the end of {}", left.iter().map(|u| u.name.as_str()).collect::<Vec<_>>().join(", "));
+                }
+                println!("ltoarcd: stopped");
+                let _ = std::fs::remove_file(&sock);
+                return Ok(());
+            }
+        }
+        shared.lock().unwrap().unrecorded.extend(left);
         std::thread::sleep(Duration::from_millis(500));
     }
 }
@@ -448,5 +564,53 @@ pub fn client_cmd(jobs_path: Option<&Path>, cmd: DaemonCmd) -> Result<()> {
             println!("http://{addr}/#login={}", token.trim());
             Ok(())
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ltoarc_catalog::Catalog;
+
+    #[test]
+    fn ends_of_runs_are_kept_until_recorded() {
+        let t = tempfile::tempdir().unwrap();
+        let db = t.path().join("cat.db");
+        let cat = Catalog::open(&db).unwrap();
+        // One that cannot be written to.
+        let stuck = Catalog::open_reader(&db).unwrap();
+        let log = |n: &str| t.path().join(format!("{n}.log"));
+        let run = |job: &str, log: &Path| cat.start_job_run(job, "r", Some(&log.to_string_lossy())).unwrap();
+        let ended = |name: &str, run_id: Option<i64>, status: &'static str| Unrecorded {
+            name: name.into(),
+            run_id,
+            log: log(name),
+            status,
+            summary: format!("{name} is over"),
+            said: false,
+        };
+        let (killed, done) = (run("killed", &log("killed")), run("done", &log("done")));
+        cat.end_job_run(done, "ok", "its own words").unwrap();
+        let task = run("@verify", &log("task"));
+        std::fs::write(log("early"), "error: no such option\n").unwrap();
+        let list = vec![ended("killed", None, "failed"), ended("done", None, "ok"), ended("task", Some(task), "ok"), ended("early", None, "failed"), ended("unborn", None, "failed"), ended("partly", None, "incomplete")];
+        let notes = t.path().join("notes");
+        let notify = NotifyCfg { command: Some(format!("echo \"$LTOARC_EVENT $LTOARC_JOB $LTOARC_MESSAGE\" >> {}", notes.display())), ..Default::default() };
+
+        let list = record_all(&stuck, list, &notify);
+        assert_eq!((list.len(), list.iter().filter(|u| u.said).count()), (6, 1), "all are kept, and only the first one was tried");
+        assert_eq!(cat.job_run(killed).unwrap().unwrap().status, "running");
+        assert!(record_all(&cat, list, &notify).is_empty());
+
+        let last = |job: &str| cat.job_runs(job, 5).unwrap().into_iter().map(|r| (r.status, r.summary.unwrap_or_default(), r.ended.is_some())).collect::<Vec<_>>();
+        let is = |status: &str, summary: &str| vec![(status.to_string(), summary.to_string(), true)];
+        assert_eq!(last("killed"), is("failed", "killed is over"));
+        assert_eq!(last("done"), is("ok", "its own words"));
+        assert_eq!(last("@verify"), is("ok", "task is over"));
+        assert_eq!(last("early"), is("failed", "error: no such option"));
+        assert_eq!(last("unborn"), is("failed", "unborn is over"));
+        assert_eq!(last("partly"), is("incomplete", "partly is over"));
+        // Each once.
+        assert_eq!(std::fs::read_to_string(&notes).unwrap(), "failed killed killed is over\nfailed early error: no such option\nfailed unborn unborn is over\nincomplete partly partly is over\n");
     }
 }

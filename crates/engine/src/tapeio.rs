@@ -26,6 +26,13 @@ impl<'a> TapeBlocks<'a> {
         self
     }
 
+    /// Step over the block that could not be read, in the tape file that begins at block `start`
+    /// (a drive may stand on either side of such a block).
+    pub fn skip_bad(&mut self, start: u64) -> Result<()> {
+        self.blocks += 1;
+        self.locate(Position { partition: 0, object: start + self.blocks })
+    }
+
     pub fn locate(&mut self, pos: Position) -> Result<()> {
         self.hit_filemark = false;
         self.hit_eod = false;

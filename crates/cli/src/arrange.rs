@@ -123,15 +123,15 @@ fn shelf(e: &Element) -> bool {
 
 fn arrange(ctx: &Ctx, lib: &LibraryRow, list: &[(VolumeRow, Place)], swap: bool, dry_run: bool) -> Result<()> {
     // Hold the robot from reading the inventory to the last move.
-    let _arm = ctx.leases.changer(lib)?;
-    let mut changer = ctx.open_changer(lib)?;
-    let inv = ctx.inventory(&lib, &mut *changer)?;
+    let (_arm, mut changer, inv) = ctx.hold_changer(lib)?;
     let name = |a: u16| lib.element_name(a as i64);
     let full: BTreeSet<u16> = inv.elements.iter().filter(|e| shelf(e) && e.full).map(|e| e.address).collect();
     // The cartridges to move (name, catalog entry) by the element they are in.
     let mut who: HashMap<u16, (String, Option<VolumeRow>)> = HashMap::new();
     let mut wants: Vec<(u16, u16)> = Vec::new();
     for (v, place) in list {
+        // (Read again: another process may have moved it before this one got the robot.)
+        let v = &ctx.volume(&v.barcode)?;
         let el = ctx.find_element(v, &inv).ok_or_else(|| anyhow!("{} is not in {} any more; run `ltoarc tape register`", v.barcode, lib.name))?;
         if !shelf(&el) {
             bail!("{} is in a drive; `ltoarc tape unload --slot N` puts it in a slot", v.barcode);
@@ -192,18 +192,9 @@ fn arrange(ctx: &Ctx, lib: &LibraryRow, list: &[(VolumeRow, Place)], swap: bool,
         if dry_run {
             println!("would move {bc} from {} {} to {}", lib.name, name(from), name(to));
         } else {
-            let _hold = crate::hold::Hold::new();
-            changer.move_medium(from, to)?;
-            if let Some(v) = &v {
-                let mut v = ctx.volume(&v.barcode)?;
-                v.library_id = Some(lib.id);
-                v.element = Some(to as i64);
-                ctx.cat.update_volume(&v)?;
-                ctx.cat.log_event("tape", &v.barcode, &format!("moved from {} to {}", name(from), name(to)))?;
-            } else {
-                // A cartridge without a name, moved out of the way: it waits to be named there.
-                ctx.cat.unnamed_moved(lib.id, from as i64, to as i64)?;
-            }
+            // (A cartridge without a name, moved out of the way, waits to be named there.)
+            let known = v.as_ref().map(|v| v.barcode.as_str());
+            crate::tape::robot_move(ctx, lib, &mut *changer, known, from, to, &format!("moved from {} to {}", name(from), name(to)))?;
             println!("{bc} moved from {} {} to {}", lib.name, name(from), name(to));
         }
         who.insert(to, (bc, v));

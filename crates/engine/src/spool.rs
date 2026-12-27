@@ -8,7 +8,7 @@
 
 use std::fs::{File, OpenOptions};
 use std::io;
-use std::os::unix::fs::FileExt;
+use std::os::unix::fs::{DirBuilderExt, FileExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
@@ -53,10 +53,11 @@ impl Spool {
 
     fn with_segments(root: &Path, segment: u64) -> io::Result<Spool> {
         static SEQ: AtomicU64 = AtomicU64::new(0);
-        std::fs::create_dir_all(root)?;
+        ltoarc_catalog::private::dir(root)?;
         remove_stale(root);
         let dir = root.join(format!("{PREFIX}{}-{}", std::process::id(), SEQ.fetch_add(1, Ordering::Relaxed)));
-        std::fs::create_dir(&dir)?;
+        // It holds the files being saved, as they are.
+        std::fs::DirBuilder::new().mode(0o700).create(&dir)?;
         Ok(Spool { dir, segment, tail: Mutex::new((0, None)), head: Mutex::new(None) })
     }
 
@@ -77,7 +78,7 @@ impl Spool {
         }
         let (off, seg) = (t.0, t.0 / size);
         if t.1.as_ref().map(|f| f.0) != Some(seg) {
-            let f = OpenOptions::new().create(true).write(true).truncate(false).open(self.segment(seg))?;
+            let f = OpenOptions::new().create(true).write(true).truncate(false).mode(0o600).open(self.segment(seg))?;
             t.1 = Some((seg, f));
         }
         t.1.as_ref().unwrap().1.write_all_at(data, off % size)?;
@@ -165,6 +166,10 @@ mod tests {
         assert_eq!(offs, vec![0, seg, 2 * seg]);
         assert_eq!(s.read(offs[0], big).unwrap(), block(0, big));
         assert!(s.segment(0).exists());
+        for p in [s.dir().to_path_buf(), s.segment(0)] {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(&p).unwrap().permissions().mode() & 0o077, 0, "{}", p.display());
+        }
         // Reading into the next segment deletes the first.
         assert_eq!(s.read(offs[1], big).unwrap(), block(1, big));
         assert!(!s.segment(0).exists());

@@ -11,14 +11,19 @@
 //! The cache is also the buffer between tape and reader: chunks not yet read are never
 //! evicted, and when they fill it the tape side waits, so the drive is matched to the
 //! reader's pace (or stops once) rather than running ahead and having data thrown away. A
-//! reader that stops reading part-way lets the fetch go after a few seconds. A read that
-//! cannot be served in time, or whose data fails its BLAKE3 check, gets EIO.
+//! reader that stops reading part-way lets the fetch go after a few seconds. Data that cannot
+//! be read, or fails its BLAKE3 check, is read from another copy when there is one; only the
+//! files it belongs to get EIO when there is not, as does a read that cannot be served in time,
+//! and opening a version whose data is not held (seen only in the view of its session). What
+//! failed is remembered for a while, so that a reader that goes on does not have the tape
+//! searched again for each block, and then tried again: the cause may have been a drive in
+//! trouble, or a cartridge that has come back since.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-use anyhow::{anyhow, Result};
+use anyhow::{anyhow, bail, Result};
 use ltoarc_engine::restore::{self, Piece};
 
 use crate::ctx::Ctx;
@@ -30,6 +35,7 @@ const ABANDONED: Duration = Duration::from_secs(10);
 
 /// A file's data: chunk spans (chunk id, file offset, length), sorted by offset, and where
 /// each chunk is on tape.
+#[derive(Clone)]
 struct FileMap {
     spans: Vec<(i64, u64, u64)>,
     pieces: HashMap<i64, (String, Piece)>,
@@ -42,7 +48,10 @@ struct State {
     waiting: HashMap<u64, (i64, u64)>,
     next_token: u64,
     files: HashMap<i64, Arc<FileMap>>,
-    failed: HashMap<i64, String>,
+    /// Objects whose data cannot be looked up, and chunks that no copy gives, since when and
+    /// why: only reads that need those fail.
+    failed: HashMap<i64, (Instant, String)>,
+    bad: HashMap<i64, (Instant, String)>,
     /// Chunk id -> data, least recently used first.
     cache: HashMap<i64, Arc<Vec<u8>>>,
     lru: VecDeque<i64>,
@@ -65,11 +74,30 @@ pub struct Fetcher {
     cv: Condvar,
     capacity: u64,
     timeout: Duration,
+    /// How long what failed is not tried again.
+    retry: Duration,
 }
 
 impl Fetcher {
-    pub fn new(capacity: u64, timeout: Duration) -> Arc<Fetcher> {
-        Arc::new(Fetcher { st: Mutex::new(State::default()), cv: Condvar::new(), capacity, timeout })
+    pub fn new(capacity: u64, timeout: Duration, retry: Duration) -> Arc<Fetcher> {
+        Arc::new(Fetcher { st: Mutex::new(State::default()), cv: Condvar::new(), capacity, timeout, retry })
+    }
+
+    /// Forget that `object` failed at `offset..end` when that is long enough ago. Its data is
+    /// looked up afresh then: the catalog may know other copies by now.
+    fn forget_failure(&self, st: &mut State, object: i64, offset: u64, end: u64) {
+        let old = |f: Option<&(Instant, String)>| f.is_some_and(|(since, _)| since.elapsed() >= self.retry);
+        if old(st.failed.get(&object)) {
+            st.failed.remove(&object);
+        }
+        let Some(map) = st.files.get(&object).cloned() else { return };
+        if map.spans.iter().any(|(c, o, l)| o + l > offset && *o < end && old(st.bad.get(c))) {
+            // All of the file's, so that it is read on in one pass.
+            for (c, _, _) in &map.spans {
+                st.bad.remove(c);
+            }
+            st.files.remove(&object);
+        }
     }
 
     /// Add a chunk read from tape, waiting while unread data fills the cache. False when
@@ -89,6 +117,7 @@ impl Fetcher {
             st = self.cv.wait_timeout(st, Duration::from_millis(500)).unwrap().0;
         }
         st.queued.remove(&chunk);
+        st.bad.remove(&chunk);
         st.cached_bytes += len;
         if st.cache.insert(chunk, Arc::new(data)).is_none() {
             st.lru.push_back(chunk);
@@ -115,11 +144,15 @@ impl Fetcher {
         true
     }
 
-    fn fail(&self, objects: &[i64], why: &str) {
+    fn fail(&self, object: i64, why: String) {
+        self.st.lock().unwrap().failed.insert(object, (Instant::now(), why));
+        self.cv.notify_all();
+    }
+
+    fn fail_chunk(&self, chunk: i64, why: String) {
         let mut st = self.st.lock().unwrap();
-        for o in objects {
-            st.failed.insert(*o, why.to_string());
-        }
+        st.queued.remove(&chunk);
+        st.bad.insert(chunk, (Instant::now(), why));
         self.cv.notify_all();
     }
 }
@@ -133,15 +166,20 @@ impl ltoarc_fs::Data for Fetcher {
         let begun = Instant::now();
         let deadline = begun + self.timeout;
         let mut st = self.st.lock().unwrap();
+        self.forget_failure(&mut st, object_id, offset, end);
         let token = st.next_token;
         st.next_token += 1;
         let result = loop {
-            if let Some(why) = st.failed.get(&object_id) {
+            if let Some((_, why)) = st.failed.get(&object_id) {
                 eprintln!("read of object {object_id} failed: {why}");
                 break Err(libc::EIO);
             }
             if let Some(map) = st.files.get(&object_id).cloned() {
                 let want: Vec<&(i64, u64, u64)> = map.spans.iter().filter(|(_, o, l)| o + l > offset && *o < end).collect();
+                if let Some((_, why)) = want.iter().find_map(|(c, _, _)| st.bad.get(c)) {
+                    eprintln!("read of object {object_id} at {offset} failed: {why}");
+                    break Err(libc::EIO);
+                }
                 if want.iter().all(|(c, _, _)| st.cache.contains_key(c)) {
                     // Holes of sparse files read as zeros.
                     let mut out = vec![0u8; (end - offset) as usize];
@@ -190,7 +228,7 @@ impl ltoarc_fs::Data for Fetcher {
 
 /// Serve the fetcher's requests until the filesystem is unmounted.
 pub fn serve(ctx: &Ctx, f: &Fetcher, read_buffer: u64, unmounted: &dyn Fn() -> bool) -> Result<()> {
-    let mut stream_starts = HashMap::new();
+    let mut stream_starts = restore::StreamStarts::new();
     loop {
         let batch: Vec<(i64, u64)> = {
             let mut st = f.st.lock().unwrap();
@@ -236,7 +274,7 @@ pub fn serve(ctx: &Ctx, f: &Fetcher, read_buffer: u64, unmounted: &dyn Fn() -> b
                         m
                     }
                     Err(e) => {
-                        f.fail(&[object], &format!("{e:#}"));
+                        f.fail(object, format!("{e:#}"));
                         continue;
                     }
                 },
@@ -248,23 +286,44 @@ pub fn serve(ctx: &Ctx, f: &Fetcher, read_buffer: u64, unmounted: &dyn Fn() -> b
                 if o + l <= offset {
                     continue;
                 }
-                if st.cache.contains_key(chunk) || !st.queued.insert(*chunk) {
+                if st.cache.contains_key(chunk) || st.bad.contains_key(chunk) || !st.queued.insert(*chunk) {
                     continue;
                 }
                 let (barcode, piece) = map.pieces[chunk].clone();
                 by_tape.entry(barcode).or_default().push((object, piece));
             }
         }
-        for (barcode, mut wanted) in by_tape {
+        // Copies tried for each chunk that failed, and cartridges that could not be read at
+        // all; what failed is looked for on other copies until there are none.
+        let mut tried: HashMap<i64, Vec<i64>> = HashMap::new();
+        let mut unread: HashSet<String> = HashSet::new();
+        while let Some(barcode) = by_tape.keys().next().cloned() {
+            let mut wanted = by_tape.remove(&barcode).unwrap_or_default();
             wanted.sort_by_key(|(_, p)| (p.placement.partition, p.placement.block, p.placement.offset));
-            let objects: Vec<i64> = wanted.iter().map(|(o, _)| *o).collect();
-            if let Err(e) = fetch(ctx, f, &barcode, &wanted, read_buffer) {
-                let mut st = f.st.lock().unwrap();
-                for (_, p) in &wanted {
-                    st.queued.remove(&p.chunk.id);
+            let failed = match fetch(ctx, f, &barcode, &wanted, read_buffer) {
+                Ok(failed) => failed,
+                Err(e) => {
+                    // The mount goes on; the drive is for others too after a read that failed.
+                    ctx.leases.release_all();
+                    unread.insert(barcode.clone());
+                    wanted.into_iter().map(|(o, p)| (o, p, format!("{e:#}"))).collect()
                 }
-                drop(st);
-                f.fail(&objects, &format!("{barcode}: {e:#}"));
+            };
+            if let Some((_, _, why)) = failed.first() {
+                eprintln!("{barcode}: {} chunk(s) could not be read ({why}); looking for other copies", failed.len());
+            }
+            for (object, p, why) in failed {
+                let t = tried.entry(p.chunk.id).or_default();
+                t.push(p.placement.copy);
+                let Some((b, other)) = restore::other_copy(&ctx.cat, &p, t, &unread, &mut stream_starts).unwrap_or(None) else {
+                    f.fail_chunk(p.chunk.id, format!("{barcode}: {why}"));
+                    continue;
+                };
+                // From there as well when it is read again.
+                if let Some(m) = f.st.lock().unwrap().files.get_mut(&object) {
+                    Arc::make_mut(m).pieces.insert(p.chunk.id, (b.clone(), other.clone()));
+                }
+                by_tape.entry(b).or_default().push((object, other));
             }
         }
         f.cv.notify_all();
@@ -272,16 +331,24 @@ pub fn serve(ctx: &Ctx, f: &Fetcher, read_buffer: u64, unmounted: &dyn Fn() -> b
 }
 
 /// Where object `object`'s data is (the file holding it, for one stored by reference).
-fn file_map(ctx: &Ctx, object: i64, stream_starts: &mut HashMap<(i64, i64), i64>) -> Result<FileMap> {
+fn file_map(ctx: &Ctx, object: i64, stream_starts: &mut restore::StreamStarts) -> Result<FileMap> {
     let o = ctx.cat.object(object)?.ok_or_else(|| anyhow!("object {object} is not in the catalog"))?;
+    if let Some(why) = o.not_held() {
+        bail!("this version {why}");
+    }
     let pieces = restore::object_pieces(&ctx.cat, &o, 0, None, stream_starts)?;
+    if let Some(why) = pieces.missing {
+        bail!("{why}");
+    }
+    let pieces = pieces.list;
     let mut spans: Vec<(i64, u64, u64)> = pieces.iter().map(|(_, p)| (p.chunk.id, p.chunk.offset as u64, p.chunk.raw_len as u64)).collect();
     spans.sort_by_key(|s| s.1);
     Ok(FileMap { spans, pieces: pieces.into_iter().map(|(b, p)| (p.chunk.id, (b, p))).collect() })
 }
 
-/// Load `barcode` and read the wanted pieces into the cache.
-fn fetch(ctx: &Ctx, f: &Fetcher, barcode: &str, wanted: &[(i64, Piece)], read_buffer: u64) -> Result<()> {
+/// Load `barcode` and read the wanted pieces into the cache. Those that could not be read come
+/// back with the reason; an error means that the cartridge could not be read at all.
+fn fetch(ctx: &Ctx, f: &Fetcher, barcode: &str, wanted: &[(i64, Piece)], read_buffer: u64) -> Result<Vec<(i64, Piece, String)>> {
     let sessions: HashSet<i64> = wanted.iter().map(|(_, p)| p.session_id).collect();
     let deks = restore::session_keys(&ctx.cat, &sessions, &ctx.keys)?;
     let (d, mut drive) = tape::load(ctx, barcode, None)?;
@@ -305,15 +372,22 @@ fn fetch(ctx: &Ctx, f: &Fetcher, barcode: &str, wanted: &[(i64, Piece)], read_bu
     pieces.sort_by_key(|p| (p.placement.partition, p.placement.block, p.placement.offset, p.chunk.pack_offset));
     let bytes: u64 = pieces.iter().map(|p| p.chunk.raw_len as u64).sum();
     eprintln!("reading {} chunk(s), {} MB, from {barcode} in drive {}", pieces.len(), bytes / 1_000_000, d.name);
-    let mut errors = Vec::new();
+    let mut failed = Vec::new();
     // Reads follow the reader's pace within the drive's speed-matching range.
     let v = ctx.volume(barcode)?;
     let pace = crate::archive::read_pace(ctx, &d, &v, false)?;
     let mut given_up = false;
-    let r = restore::read_volume(&mut *drive, barcode, v.uuid.as_deref(), &pieces, read_buffer, pace, &deks, &mut errors, &mut |p, _, data| {
-        if !f.insert(p.chunk.id, data.to_vec()) {
-            given_up = true;
-            anyhow::bail!("readers stopped");
+    let r = restore::read_volume(&mut *drive, barcode, v.uuid.as_deref(), &pieces, read_buffer, pace, &deks, &mut |p, data| {
+        match data {
+            Ok((_, data)) => {
+                if !f.insert(p.chunk.id, data.to_vec()) {
+                    given_up = true;
+                    bail!("readers stopped");
+                }
+            }
+            // (A pack's other members were not asked for.)
+            Err(why) if p.item != usize::MAX => failed.push((wanted[p.item].0, wanted[p.item].1.clone(), why)),
+            Err(_) => {}
         }
         Ok(())
     });
@@ -322,7 +396,8 @@ fn fetch(ctx: &Ctx, f: &Fetcher, barcode: &str, wanted: &[(i64, Piece)], read_bu
         // may be evicted.
         eprintln!("readers stopped taking data from {barcode}; leaving the rest for later");
         let mut st = f.st.lock().unwrap();
-        for p in &pieces {
+        let failed: HashSet<i64> = failed.iter().map(|(_, p, _)| p.chunk.id).collect();
+        for p in pieces.iter().filter(|p| !failed.contains(&p.chunk.id)) {
             st.queued.remove(&p.chunk.id);
         }
         st.unread.clear();
@@ -330,17 +405,13 @@ fn fetch(ctx: &Ctx, f: &Fetcher, barcode: &str, wanted: &[(i64, Piece)], read_bu
     }
     // Others may use the drive between reads; the cartridge stays in it.
     ctx.leases.release(&d);
-    let bad: Vec<i64> = errors.iter().filter(|(i, _)| *i != usize::MAX).map(|(i, _)| wanted[*i].0).collect();
-    if !bad.is_empty() {
-        f.fail(&bad, &errors.iter().map(|(_, e)| e.clone()).collect::<Vec<_>>().join("; "));
-    }
     if given_up {
-        return Ok(());
+        return Ok(failed);
     }
     let stats = r?;
     eprintln!("read {barcode}: {}", stats.describe());
     for l in stats.pace_lines() {
         eprintln!("  {l}");
     }
-    Ok(())
+    Ok(failed)
 }

@@ -3,9 +3,10 @@
 //! A *world* is a directory. `world.json` holds libraries, drives and cartridges; each
 //! cartridge partition is stored as `tapes/<id>/p<N>.idx` (one 13-byte entry per logical
 //! object: kind u8, length u32 LE, data offset u64 LE) plus `p<N>.dat` (block payloads).
-//! A process that opens a world holds an exclusive `flock` on `world.lock` while any handle
-//! is alive and keeps the state in memory, writing `world.json` back lazily; other processes
-//! wait for the lock.
+//! One process at a time holds an exclusive `flock` on `world.lock`, with the state in memory,
+//! writing `world.json` back lazily. It hands the world over as soon as another process asks
+//! (by taking `world.want`), and takes it again for its next command, so several processes can
+//! work with one world: one with a cartridge in a drive, others at the robot or other drives.
 //!
 //! Behaviour follows the IBM LTO SCSI Reference where it matters to ltoarc: append-only
 //! writes (writing truncates everything after the position), early warning before the end of
@@ -24,6 +25,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use ltoarc_scsi::density::{self as dens, medium_type};
 use ltoarc_scsi::log::{self as lg, LogParam};
 use ltoarc_scsi::mam::{self, id as mam_id, Format};
+use ltoarc_scsi::{Sense, SenseKey};
 use serde::{Deserialize, Serialize};
 
 use crate::generation::{drive_access, drive_media};
@@ -455,6 +457,9 @@ struct TapeState {
     manufactured: String,
     change_ref: u32,
     cleaning_cycles_left: u32,
+    /// Fault injection: (partition, block) that cannot be read.
+    #[serde(default)]
+    bad_blocks: Vec<(u8, u64)>,
 }
 
 impl TapeState {
@@ -481,6 +486,21 @@ fn now() -> u64 {
 
 fn sim_err(msg: impl Into<String>) -> Error {
     Error::Invalid(msg.into())
+}
+
+/// Medium error, unrecovered read error: what a drive reports for a block it cannot read.
+fn medium_error() -> Error {
+    ltoarc_scsi::Error::Check(Sense {
+        key: SenseKey::MediumError,
+        asc: 0x11,
+        ascq: 0x00,
+        filemark: false,
+        eom: false,
+        ili: false,
+        information: None,
+        progress: None,
+    })
+    .into()
 }
 
 fn medium_type_code(g: Generation, kind: MediaKind) -> u8 {
@@ -599,18 +619,71 @@ impl Part {
 // ---------------------------------------------------------------------------------------
 // World
 
-/// In-process state of an open world. The process holds the world's lock while any handle
-/// exists; state is written back lazily (and always when the last handle goes away).
+/// How often a process that holds a world looks whether another one asks for it.
+const HAND_OVER: Duration = Duration::from_millis(5);
+
+/// In-process state of an open world, good while `held`: then this process has the world's
+/// lock. State is written back lazily (and always when a handle goes away or another process
+/// gets the world).
 struct Shared {
     root: PathBuf,
-    _lock: File,
+    lock: File,
+    want: File,
+    held: bool,
     state: WorldState,
     dirty: bool,
     lazy_ops: u32,
     last_save: Instant,
 }
 
+/// flock, false when another process has it (with LOCK_NB).
+fn flock(f: &File, how: i32) -> Result<bool> {
+    loop {
+        // SAFETY: flock on a valid descriptor; released when the file is closed.
+        if unsafe { libc::flock(f.as_raw_fd(), how) } == 0 {
+            return Ok(true);
+        }
+        let e = std::io::Error::last_os_error();
+        match e.raw_os_error() {
+            Some(libc::EINTR) => {}
+            Some(libc::EWOULDBLOCK) => return Ok(false),
+            _ => return Err(e.into()),
+        }
+    }
+}
+
 impl Shared {
+    /// Get the world, from another process if one has it, with the state that one left.
+    fn hold(&mut self) -> Result<()> {
+        if self.held {
+            return Ok(());
+        }
+        flock(&self.want, libc::LOCK_EX)?;
+        let got = flock(&self.lock, libc::LOCK_EX);
+        flock(&self.want, libc::LOCK_UN)?;
+        got?;
+        self.state = serde_json::from_slice(&fs::read(self.root.join("world.json"))?).map_err(|e| sim_err(format!("world.json: {e}")))?;
+        self.held = true;
+        Ok(())
+    }
+
+    /// Let another process have the world if one asks for it.
+    fn hand_over(&mut self) -> Result<()> {
+        if !self.held {
+            return Ok(());
+        }
+        if flock(&self.want, libc::LOCK_EX | libc::LOCK_NB)? {
+            flock(&self.want, libc::LOCK_UN)?;
+            return Ok(());
+        }
+        if self.dirty {
+            self.save()?;
+        }
+        self.held = false;
+        flock(&self.lock, libc::LOCK_UN)?;
+        Ok(())
+    }
+
     fn save(&mut self) -> Result<()> {
         let tmp = self.root.join("world.json.tmp");
         fs::write(&tmp, serde_json::to_vec_pretty(&self.state).map_err(|e| sim_err(e.to_string()))?)?;
@@ -641,6 +714,18 @@ fn registry() -> &'static Registry {
 pub struct SimWorld {
     root: PathBuf,
     shared: Arc<Mutex<Shared>>,
+}
+
+impl Drop for SimWorld {
+    /// The state is written back here, not only with the last handle: the thread that looks
+    /// out for other processes may have the last one for a moment, while this process ends.
+    fn drop(&mut self) {
+        if let Ok(mut sh) = self.shared.lock() {
+            if sh.dirty {
+                let _ = sh.save();
+            }
+        }
+    }
 }
 
 impl std::fmt::Debug for SimWorld {
@@ -724,28 +809,33 @@ impl SimWorld {
         Self::attach(root.canonicalize()?, None)
     }
 
-    /// Share the process-wide state of a world, taking its lock on first use.
+    /// Share the process-wide state of a world.
     fn attach(root: PathBuf, init: Option<WorldState>) -> Result<SimWorld> {
         let mut reg = registry().lock().unwrap();
         if let Some(shared) = reg.get(&root).and_then(Weak::upgrade) {
             return Ok(SimWorld { root, shared });
         }
-        let lock = OpenOptions::new().create(true).truncate(false).write(true).open(root.join("world.lock"))?;
-        // SAFETY: flock on a valid descriptor; released when the file is closed.
-        if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) } != 0 {
-            return Err(std::io::Error::last_os_error().into());
-        }
-        let fresh = init.is_some();
-        let state = match init {
-            Some(s) => s,
-            None => serde_json::from_slice(&fs::read(root.join("world.json"))?)
-                .map_err(|e| sim_err(format!("world.json: {e}")))?,
-        };
-        let mut sh = Shared { root: root.clone(), _lock: lock, state, dirty: false, lazy_ops: 0, last_save: Instant::now() };
-        if fresh {
-            sh.save()?;
+        let open = |name: &str| OpenOptions::new().create(true).truncate(false).write(true).open(root.join(name));
+        let (lock, want) = (open("world.lock")?, open("world.want")?);
+        let mut sh = Shared { root: root.clone(), lock, want, held: false, state: WorldState::default(), dirty: false, lazy_ops: 0, last_save: Instant::now() };
+        match init {
+            Some(st) => {
+                flock(&sh.lock, libc::LOCK_EX)?;
+                (sh.held, sh.state) = (true, st);
+                sh.save()?;
+            }
+            None => sh.hold()?,
         }
         let shared = Arc::new(Mutex::new(sh));
+        let weak = Arc::downgrade(&shared);
+        std::thread::spawn(move || loop {
+            std::thread::sleep(HAND_OVER);
+            let Some(shared) = weak.upgrade() else { return };
+            let Ok(mut sh) = shared.lock() else { return };
+            if let Err(e) = sh.hand_over() {
+                eprintln!("warning: simulated world {}: {e}", sh.root.display());
+            }
+        });
         reg.insert(root.clone(), Arc::downgrade(&shared));
         Ok(SimWorld { root, shared })
     }
@@ -766,6 +856,7 @@ impl SimWorld {
 
     fn with_mode<R>(&self, now: bool, f: impl FnOnce(&mut WorldState, &Path) -> Result<R>) -> Result<R> {
         let mut sh = self.shared.lock().unwrap();
+        sh.hold()?;
         let root = sh.root.clone();
         let r = f(&mut sh.state, &root);
         sh.dirty = true;
@@ -778,7 +869,9 @@ impl SimWorld {
 
     /// Write the state back now.
     pub fn flush(&self) -> Result<()> {
-        self.shared.lock().unwrap().save()
+        let mut sh = self.shared.lock().unwrap();
+        sh.hold()?;
+        sh.save()
     }
 
     /// Put a new cartridge into a library slot. Returns its internal id.
@@ -822,6 +915,7 @@ impl SimWorld {
                     manufactured: "20260101".into(),
                     change_ref: 0,
                     cleaning_cycles_left: if spec.kind == MediaKind::Cleaning { 50 } else { 0 },
+                    bad_blocks: Vec::new(),
                 },
             );
             Ok(id)
@@ -845,6 +939,16 @@ impl SimWorld {
     pub fn fail_writes_after(&self, drive_serial: &str, blocks: Option<u64>) -> Result<()> {
         self.with(|st, _| {
             drive_state(st, drive_serial)?.fail_after = blocks;
+            Ok(())
+        })
+    }
+
+    /// Fault injection: blocks (of partition 0) of a cartridge that no drive can read, as on
+    /// damaged tape: reading one is a medium error. Replaces those set before.
+    pub fn set_bad_blocks(&self, barcode: &str, blocks: impl IntoIterator<Item = u64>) -> Result<()> {
+        self.with(|st, _| {
+            let t = st.tapes.values_mut().find(|t| t.barcode.as_deref() == Some(barcode)).ok_or_else(|| sim_err("no such cartridge"))?;
+            t.bad_blocks = blocks.into_iter().map(|b| (0, b)).collect();
             Ok(())
         })
     }
@@ -1269,6 +1373,12 @@ impl TapeDrive for SimDrive {
             }
             let part = Part::new(root, &t.id, d.partition);
             let Some(e) = part.entry(d.object)? else { return Ok(ReadStatus::EndOfData) };
+            if t.bad_blocks.contains(&(d.partition, d.object)) {
+                // The tape stays before the block here; where a real drive leaves it after a
+                // failed read is not to be relied on.
+                d.hard_read_errors += 1;
+                return Err(medium_error());
+            }
             d.object += 1;
             if e.kind == KIND_FILEMARK {
                 d.motion_read(0);
@@ -1807,6 +1917,34 @@ mod tests {
         let src = inv.find_barcode(barcode).unwrap().address;
         c.move_medium(src, ADDR_DRIVE).unwrap();
         w.drive("D8").unwrap()
+    }
+
+    /// A bad block is a medium error every time; the blocks around it read as before.
+    #[test]
+    fn bad_block_is_a_medium_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let w = world(dir.path());
+        let mut d = load(&w, "AA0001L8");
+        for b in 0..4u8 {
+            d.write_block(&[b; 100]).unwrap();
+        }
+        d.write_filemarks(1).unwrap();
+        w.set_bad_blocks("AA0001L8", [1]).unwrap();
+        assert!(w.set_bad_blocks("ZZ0001L8", [1]).is_err());
+        d.locate(Position { partition: 0, object: 0 }).unwrap();
+        let mut buf = vec![0; 200];
+        assert_eq!(d.read_block(&mut buf).unwrap(), ReadStatus::Data(100));
+        for _ in 0..2 {
+            let e = d.read_block(&mut buf).unwrap_err();
+            assert!(e.is_medium_error() && e.to_string().contains("unrecovered read error"), "{e}");
+        }
+        d.locate(Position { partition: 0, object: 2 }).unwrap();
+        assert_eq!((d.read_block(&mut buf).unwrap(), buf[0]), (ReadStatus::Data(100), 2));
+        assert!(!d.locate(Position { partition: 9, object: 0 }).unwrap_err().is_medium_error(), "other errors are told apart");
+        // As good as new once cleared.
+        w.set_bad_blocks("AA0001L8", []).unwrap();
+        d.locate(Position { partition: 0, object: 1 }).unwrap();
+        assert_eq!((d.read_block(&mut buf).unwrap(), buf[0]), (ReadStatus::Data(100), 1));
     }
 
     #[test]

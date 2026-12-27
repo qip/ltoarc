@@ -39,6 +39,28 @@ fn fails(dir: &Path, args: &[&str]) -> String {
     text
 }
 
+/// A command that finishes its work with something missing exits with 3, and its last line
+/// says what.
+fn incomplete(dir: &Path, args: &[&str]) -> String {
+    let out = ltoarc(dir, args);
+    let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    assert_eq!(out.status.code(), Some(3), "ltoarc {args:?} should end incomplete:\n{text}");
+    assert!(text.lines().last().is_some_and(|l| l.starts_with("incomplete: ")), "{text}");
+    text
+}
+
+/// A simulated world with these drives and cartridges (of `mib` MiB) in it, in the catalog.
+fn world(dir: &Path, drives: &[&str], tapes: &str, mib: u64) {
+    let mut c = Command::new(env!("CARGO_BIN_EXE_ltoarc"));
+    c.args(["sim", "create"]).arg(dir.join("world")).args(["--tapes", tapes, "--capacity", &capacity(mib)]);
+    for d in drives {
+        c.args(["--drive", d]);
+    }
+    assert!(c.status().unwrap().success());
+    ok(dir, &["hw", "scan"]);
+    ok(dir, &["tape", "register"]);
+}
+
 #[test]
 fn scan_register_init_m8_and_stats() {
     let tmp = tempfile::tempdir().unwrap();
@@ -149,21 +171,30 @@ fn backup_restore_and_offline_mount() {
     }
     let mnt = d.join("mnt");
     std::fs::create_dir(&mnt).unwrap();
-    let mut child = Command::new(env!("CARGO_BIN_EXE_ltoarc"))
-        .arg("--catalog")
-        .arg(d.join("cat.db"))
-        .arg("mount")
-        .arg(&mnt)
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .unwrap();
     let inner = mnt.join(src.strip_prefix("/").unwrap());
-    for _ in 0..100 {
-        if inner.exists() {
-            break;
+    let mount = |more: &[&str]| {
+        let child = Command::new(env!("CARGO_BIN_EXE_ltoarc"))
+            .arg("--catalog")
+            .arg(d.join("cat.db"))
+            .arg("mount")
+            .arg(&mnt)
+            .args(more)
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        for _ in 0..100 {
+            if inner.exists() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
         }
-        std::thread::sleep(std::time::Duration::from_millis(50));
-    }
+        child
+    };
+    let unmount = |mut child: std::process::Child| {
+        let _ = Command::new("fusermount3").arg("-u").arg(&mnt).status();
+        let _ = child.wait();
+    };
+    let child = mount(&[]);
     let listing = |root: &Path| -> String {
         let o = Command::new("find").arg(".").args(["-printf", "%s %T@ %m %y %p %l\n"]).current_dir(root).output().unwrap();
         let mut lines: Vec<String> = String::from_utf8_lossy(&o.stdout).lines().map(str::to_string).collect();
@@ -172,9 +203,15 @@ fn backup_restore_and_offline_mount() {
     };
     let same = listing(&src) == listing(&inner);
     let xattr = Command::new("getfattr").args(["--only-values", "-n", "user.ltoarc.sha256"]).arg(inner.join("a/note.txt")).output();
+    // What is not there cannot be copied by mistake.
+    let read = std::fs::read(inner.join("a/note.txt"));
+    let copied = Command::new("cp").arg(inner.join("a/b/data.bin")).arg(d.join("copy.bin")).stderr(std::process::Stdio::null()).status().unwrap();
+    unmount(child);
+    let child = mount(&["--zeros"]);
     let zeros = std::fs::read(inner.join("a/note.txt")).unwrap_or_default();
-    let _ = Command::new("fusermount3").arg("-u").arg(&mnt).status();
-    let _ = child.wait();
+    unmount(child);
+    assert_eq!(read.unwrap_err().raw_os_error(), Some(libc::EIO));
+    assert!(!copied.success());
     assert!(same, "mounted tree differs from source:\n{}\n---\n{}", listing(&src), "(see mount)");
     if let Ok(x) = xattr {
         if x.status.success() {
@@ -600,6 +637,16 @@ fn encrypted_backup_needs_its_key() {
     ok(d, &["--key", key.to_str().unwrap(), "restore", src_s, "--to", dest.to_str().unwrap(), "--strip-prefix", src_s]);
     assert_eq!(std::fs::read(dest.join("a.txt")).unwrap(), b"private");
     assert!(ok(d, &["--key", key.to_str().unwrap(), "verify", "DC8001L8"]).contains("DC8001L8: OK"));
+    // A scan into an empty catalog finds the session, but lacks it without the key.
+    let fresh = d.join("fresh");
+    std::fs::create_dir_all(&fresh).unwrap();
+    std::os::unix::fs::symlink(d.join("world"), fresh.join("world")).unwrap();
+    ok(&fresh, &["hw", "scan"]);
+    ok(&fresh, &["tape", "register"]);
+    let scan = incomplete(&fresh, &["tape", "scan", "DC8001L8"]);
+    assert!(scan.contains("0 sessions added") && scan.contains("incomplete: 1 error(s) on DC8001L8"), "{scan}");
+    assert!(ok(&fresh, &["--key", key.to_str().unwrap(), "tape", "scan", "DC8001L8"]).contains("1 sessions added"));
+    ok(&fresh, &["tape", "unload"]);
     // Erasing the cartridge removes its sessions from the catalog, so it can start afresh.
     let init = ok(d, &["tape", "init", "DC8001L8", "--force", "--yes"]);
     assert!(init.contains("removed 1 session(s)"), "{init}");
@@ -811,6 +858,89 @@ fn copy_between_tape_sets() {
     assert!(ok(d, &["verify", "DC5002L5"]).contains("DC5002L5: OK"));
 }
 
+/// A copy made again and again takes what is new: not sessions with a whole copy on the
+/// destination cartridges, nor expired ones, unless they are named. It loads no cartridge it
+/// has no use for, and does not pass on a copy that lost a cartridge while another is whole.
+#[test]
+fn repeated_copies_take_what_is_new() {
+    let tmp = tempfile::tempdir().unwrap();
+    let d = tmp.path();
+    world(d, &["LTO-8", "LTO-8"], "DC0001L8..DC0008L8", 64);
+    let src = d.join("src");
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::write(src.join("a.bin"), noise(1, 2 << 20)).unwrap();
+    let s = src.to_str().unwrap();
+    let backup = |tape: &str| {
+        let out = ok(d, &["backup", s, "--job", "j", "--tape", tape, "--buffer", "8MiB"]);
+        out.lines().find_map(|l| l.strip_prefix("session   ")).unwrap()[..8].to_string()
+    };
+    let copy = ["copy", "--from", "DC0001L8..DC0002L8", "--to", "DC0003L8..DC0004L8", "--buffer", "8MiB"];
+    let first = backup("DC0001L8");
+    assert!(ok(d, &copy).contains("copying 1 session(s)"));
+    let again = ok(d, &copy);
+    assert!(again.contains("skipped   1 session(s) with a whole copy on DC0003L8..DC0004L8 already") && again.contains("nothing to copy"), "{again}");
+    assert!(!again.contains("moving"), "no cartridge is loaded for nothing:\n{again}");
+    let second = backup("DC0001L8");
+    let c = ok(d, &copy);
+    assert!(c.contains("copying 1 session(s)") && c.contains(&format!("session   {second} copy 1 -> copy 2 on DC0003L8")), "{c}");
+    let c = ok(d, &[&copy[..], &["--session", &first]].concat());
+    assert!(c.contains(&format!("session   {first} copy 1 -> copy 3 on DC0003L8")), "{c}");
+    let c = ok(d, &["copy", "--from-source", "--from", "DC0001L8", "--to", "DC0003L8", "--buffer", "8MiB"]);
+    assert!(c.contains("skipped   2 session(s)") && c.contains("nothing to copy"), "{c}");
+    // Starting the destination afresh, its copies do not count.
+    let c = ok(d, &[&copy[..], &["--overwrite", "--dry-run"]].concat());
+    assert!(!c.contains("skipped") && c.contains("DC0003L8: 2 session(s)") && c.contains("0 held nowhere else"), "{c}");
+    // Expired sessions stay behind.
+    ok(d, &["expire", "--job", "j", "--keep-fulls", "1", "--yes"]);
+    let c = ok(d, &["copy", "--from", "DC0001L8", "--to", "DC0004L8", "--buffer", "8MiB"]);
+    assert!(c.contains("skipped   1 expired session(s)") && c.contains(&format!("session   {second} ")) && !c.contains(&format!("session   {first} ")), "{c}");
+
+    // A copy that fills its cartridge to the end asks for no other one, and one of a session on
+    // two cartridges reads the second though it is not named.
+    std::fs::write(src.join("a.bin"), noise(2, 70 << 20)).unwrap();
+    let big = backup("DC0005L8,DC0006L8");
+    let c = ok(d, &["copy", "--from", "DC0005L8", "--to", "DC0006L8..DC0008L8", "--buffer", "8MiB"]);
+    assert!(c.contains(&format!("session   {big} copy 1 -> copy 2 on DC0007L8,DC0008L8")), "not onto the cartridge it reads:\n{c}");
+    // One of the cartridges of copy 1 goes: copy 2 has all of it, copy 1 is not copied again.
+    ok(d, &["tape", "unregister", "DC0005L8", "--force", "--yes"]);
+    let e = fails(d, &["copy", "--from", "DC0006L8", "--to", "DC0004L8", "--buffer", "8MiB"]);
+    assert!(e.contains("copy 1 of session") && e.contains("lacks a cartridge that was overwritten or forgotten; another copy has all of it"), "{e}");
+    let c = ok(d, &["copy", "--from", "DC0006L8..DC0008L8", "--to", "DC0003L8..DC0004L8", "--dry-run"]);
+    assert!(!c.contains("lacks a cartridge"), "copy 2 is taken: {c}");
+}
+
+/// The next source cartridge of a copy is in a drive another process uses: the copy gives its
+/// own source drive back, waits, and reads it there.
+#[test]
+fn copy_waits_for_a_source_cartridge_in_use() {
+    use std::os::fd::AsRawFd;
+    let tmp = tempfile::tempdir().unwrap();
+    let d = tmp.path();
+    shared_library(d, 3);
+    let s = d.join("src").display().to_string();
+    std::fs::write(d.join("src/big.bin"), noise(1, 80 << 20)).unwrap();
+    ok(d, &["backup", &s, "--tape", "DC8001L8,DC8002L8", "--buffer", "8MiB"]);
+    ok(d, &["tape", "load", "DC8002L8", "--drive", "lto8-3"]);
+    // The test is the other process: it holds the third drive's lease.
+    let lease = std::fs::OpenOptions::new().read(true).write(true).open(d.join("world/locks/drive-SIM8D0003.lock")).unwrap();
+    assert_eq!(unsafe { libc::flock(lease.as_raw_fd(), libc::LOCK_EX) }, 0);
+    let two = start(d, &["copy", "--from", "DC8001L8,DC8002L8", "--to", "NOLAB4,NOLAB6", "--buffer", "8MiB"], "two.log");
+    wait_for("the copy to wait for its next cartridge", || someone_waits(d));
+    // Its own source drive is free for others meanwhile.
+    let other = std::fs::File::open(d.join("world/locks/drive-SIM8D0001.lock")).unwrap();
+    assert_eq!(unsafe { libc::flock(other.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) }, 0, "the source drive was given back");
+    drop(other);
+    drop(lease);
+    let two = finish(d, two, "two.log");
+    assert!(two.contains("reading DC8002L8 in drive lto8-3") && two.contains("copy 1 -> copy 2 on NOLAB4,NOLAB6"), "{two}");
+    for bc in ["NOLAB4", "NOLAB6"] {
+        assert!(ok(d, &["verify", bc]).contains(&format!("{bc}: OK")));
+    }
+    for (bc, at) in [("DC8001L8", "slot 1"), ("DC8002L8", "slot 2"), ("NOLAB4", "slot 4"), ("NOLAB6", "slot 6")] {
+        assert_eq!(place(d, bc), at, "{two}");
+    }
+}
+
 /// Levels from the command line, retention, reuse of an expired cartridge, and pruning an
 /// append-only source once it has verified copies.
 #[test]
@@ -834,7 +964,7 @@ fn levels_retention_and_prune() {
     assert!(fails(d, &["backup", s, "--tape", "DC0001L8", "--level", "incremental"]).contains("needs --job"));
     // No full session yet: the first incremental one runs as a full one.
     let f = ok(d, &["backup", s, "--tape", "DC0001L8", "--job", "j", "--level", "incremental"]);
-    assert!(f.contains("had no full session yet") && f.contains("(complete, full)"), "{f}");
+    assert!(f.contains("had no full session to build on") && f.contains("(complete, full)"), "{f}");
     std::thread::sleep(std::time::Duration::from_millis(1100));
     std::fs::write(src.join("sub/b.txt"), b"second").unwrap();
     std::fs::remove_file(src.join("a.bin")).unwrap();
@@ -866,9 +996,67 @@ fn levels_retention_and_prune() {
     let p = ok(d, &["prune", "--job", "cam", "--copies", "1"]);
     assert!(p.contains("0001.mp4") && p.contains("would delete 1 file(s)"), "{p}");
     assert!(ok(d, &["prune", "--job", "cam", "--copies", "2"]).contains("would delete 0 file(s)"));
-    ok(d, &["prune", "--job", "cam", "--copies", "1", "--yes"]);
-    assert!(!cam.join("0001.mp4").exists());
+    // Attributes that changed, as on the next mount of a camera card, or a file with a hole:
+    // the contents decide.
+    let archived = |n: &str| std::fs::metadata(cam.join(n)).unwrap().modified().unwrap();
+    let f = std::fs::File::create(cam.join("holes.bin")).unwrap();
+    f.set_len(3 << 20).unwrap();
+    std::os::unix::fs::FileExt::write_all_at(&f, &noise(4, 70_000), 1 << 20).unwrap();
+    for n in ["0002.mp4", "0003.mp4", "0004.mp4"] {
+        std::fs::write(cam.join(n), noise(3, 400_000)).unwrap();
+    }
+    ok(d, &["backup", c, "--tape", "DC0003L8", "--job", "cam", "--level", "append"]);
+    ok(d, &["verify", "DC0003L8"]);
+    for n in ["0002.mp4", "holes.bin"] {
+        std::fs::set_permissions(cam.join(n), std::os::unix::fs::PermissionsExt::from_mode(0o600)).unwrap();
+    }
+    // Other contents with the size and time of what is archived; and plainly another file.
+    let t = archived("0003.mp4");
+    std::fs::write(cam.join("0003.mp4"), noise(5, 400_000)).unwrap();
+    std::fs::File::options().write(true).open(cam.join("0003.mp4")).unwrap().set_modified(t).unwrap();
+    std::fs::write(cam.join("0004.mp4"), b"new").unwrap();
+    let p = ok(d, &["prune", "--job", "cam", "--copies", "1"]);
+    assert!(p.contains("would delete 4 file(s)") && p.contains("1 kept, changed since") && p.contains("3 of them only if"), "{p}");
+    let p = ok(d, &["prune", "--job", "cam", "--copies", "1", "--yes"]);
+    assert!(p.contains("deleted 3 file(s)") && p.contains("2 kept, changed since"), "{p}");
+    let left: std::collections::BTreeSet<_> = std::fs::read_dir(&cam).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+    assert_eq!(left.into_iter().collect::<Vec<_>>(), ["0003.mp4", "0004.mp4"]);
     assert!(fails(d, &["prune", "--job", "j"]).contains("append-only"));
+}
+
+/// A full session cut short does not push out the last complete backup, however retention is
+/// run; once an incremental session has completed it, the older one goes.
+#[test]
+fn retention_keeps_the_last_complete_chain() {
+    let tmp = tempfile::tempdir().unwrap();
+    let d = tmp.path();
+    let status = Command::new(env!("CARGO_BIN_EXE_ltoarc"))
+        .args(["sim", "create"])
+        .arg(d.join("world"))
+        .args(["--drive", "LTO-8", "--tapes", "DC0001L8..DC0004L8", "--capacity", &capacity(64)])
+        .status()
+        .unwrap();
+    assert!(status.success());
+    ok(d, &["hw", "scan"]);
+    ok(d, &["tape", "register"]);
+    let src = d.join("src");
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::write(src.join("a.bin"), noise(1, 3 << 20)).unwrap();
+    let s = src.to_str().unwrap();
+    ok(d, &["backup", s, "--tape", "DC0001L8", "--job", "j"]);
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    for i in 0..3u64 {
+        std::fs::write(src.join(format!("big{i}.bin")), noise(10 + i, 30 << 20)).unwrap();
+    }
+    let cut = incomplete(d, &["backup", s, "--tape", "DC0002L8", "--job", "j"]);
+    assert!(cut.contains("(partial, full)"), "{cut}");
+    let e = ok(d, &["expire", "--job", "j", "--keep-fulls", "1", "--yes"]);
+    assert!(e.contains("nothing of job j has expired (2 session(s) kept)"), "{e}");
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    let rest = ok(d, &["backup", s, "--tape", "DC0003L8..DC0004L8", "--job", "j", "--level", "incremental"]);
+    assert!(rest.contains("(complete, incremental after"), "{rest}");
+    let e = ok(d, &["expire", "--job", "j", "--keep-fulls", "1", "--yes"]);
+    assert!(e.matches("expired  ").count() == 1 && e.contains("reusable now") && e.contains(": DC0001L8"), "{e}");
 }
 
 /// The parts (copy, part, barcode) of the one session in the catalog at `dir`.
@@ -1095,6 +1283,23 @@ fn copy_from_source_disks() {
     assert!(!r.contains("DC8001L8"), "{r}");
     assert!(std::fs::read(dest.join("big.bin")).unwrap() == noise(1, 20 << 20));
     assert_eq!(std::fs::read(dest.join("small/7.txt")).unwrap(), noise(107, 4000));
+    // A file changed since is left out of the next copy, which says so; the cartridges go back.
+    std::fs::write(src.join("small/7.txt"), noise(1, 4000)).unwrap();
+    let sid = ok(d, &["sessions"]).lines().nth(1).unwrap()[..8].to_string();
+    let c = incomplete(d, &["copy", "--from-source", "--session", &sid, "--to", "DC5001..DC5002", "--buffer", "8MiB"]);
+    assert!(c.contains("small/7.txt: changed or unreadable") && c.contains("incomplete: 1 file(s) left out of the new copy"), "{c}");
+    assert!(c.contains("put back  DC5001L5 in"), "{c}");
+    // A session named that the source cartridges do not hold: the others are copied.
+    let extra = d.join("extra.txt");
+    std::fs::write(&extra, b"elsewhere").unwrap();
+    ok(d, &["backup", extra.to_str().unwrap(), "--tape", "DC5002L5"]);
+    let cat = ltoarc_catalog::Catalog::open(&d.join("cat.db")).unwrap();
+    let ids: Vec<String> = cat.sessions().unwrap().into_iter().map(|s| s.uuid).collect();
+    let args = ["copy", "--from", "DC8001L8", "--to", "DC5001..DC5002", "--session", &ids[0], "--session", &ids[1]];
+    let plan = ok(d, &[&args[..], &["--dry-run"]].concat());
+    assert!(!plan.contains("incomplete"), "a plan lacks nothing: {plan}");
+    let c = incomplete(d, &args);
+    assert!(c.contains("copying 1 session(s)") && c.contains(&format!("incomplete: session(s) {} not on DC8001L8", ids[1])), "{c}");
 }
 
 /// Online mount: file contents come from tape, the cartridge loaded on demand; concurrent
@@ -1169,6 +1374,263 @@ fn online_mount_reads_from_tape() {
     assert!(text.contains("from DC8001L8 in drive lto8-1"), "{text}");
     // The small files share a few packs: each read once, not once per file.
     assert!(text.matches("reading ").count() < 20, "{text}");
+}
+
+/// A file that could not be read in the last run: listings and restores give the version
+/// before it and say so; the version without data fails when asked for, also in an online
+/// mount, instead of reading as an empty file.
+#[test]
+fn version_without_data_never_reads_as_empty() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let d = tmp.path();
+    let status = Command::new(env!("CARGO_BIN_EXE_ltoarc"))
+        .args(["sim", "create"])
+        .arg(d.join("world"))
+        .args(["--drive", "LTO-8", "--tapes", "DC8001L8", "--capacity", &capacity(128)])
+        .status()
+        .unwrap();
+    assert!(status.success());
+    ok(d, &["hw", "scan"]);
+    ok(d, &["tape", "register"]);
+    let src = d.join("src");
+    std::fs::create_dir_all(&src).unwrap();
+    let file = src.join("plan.txt");
+    std::fs::write(&file, "version 1").unwrap();
+    let (s, f) = (src.to_str().unwrap(), file.to_str().unwrap());
+    ok(d, &["backup", s, "--tape", "DC8001L8", "--job", "j"]);
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    std::fs::write(&file, "version 2, longer").unwrap();
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o000)).unwrap();
+    if std::fs::read(&file).is_ok() {
+        eprintln!("skipping: this user reads files of any mode");
+        return;
+    }
+    ltoarc(d, &["backup", s, "--tape", "DC8001L8", "--job", "j", "--level", "incremental"]);
+    let last = {
+        let cat = ltoarc_catalog::Catalog::open(&d.join("cat.db")).unwrap();
+        cat.sessions().unwrap().last().unwrap().id.to_string()
+    };
+
+    assert!(ok(d, &["ls", "-l", s]).contains(" 9 "), "the version of 9 bytes shows");
+    let own = ok(d, &["ls", "-l", s, "--session", &last]);
+    assert!(own.contains("[unreadable]"), "{own}");
+    let out = ltoarc(d, &["cat", f]);
+    assert!(out.status.success() && out.stdout == b"version 1", "{out:?}");
+    assert!(String::from_utf8_lossy(&out.stderr).contains("could not be read when it was backed up"), "{out:?}");
+    let out = ltoarc(d, &["cat", f, "--session", &last]);
+    assert!(!out.status.success() && out.stdout.is_empty(), "{out:?}");
+
+    let dest = d.join("restored");
+    let to = ["--to", dest.to_str().unwrap(), "--strip-prefix", s];
+    let r = ok(d, &[&["restore", s][..], &to].concat());
+    assert_eq!(r.matches("could not be read when it was backed up").count(), 1, "said once: {r}");
+    assert_eq!(std::fs::read(dest.join("plan.txt")).unwrap(), b"version 1");
+    for extra in [&["--dry-run"][..], &[]] {
+        let r = fails(d, &[&["restore", s, "--overwrite", "--session", &last][..], &to, extra].concat());
+        assert!(r.contains("this version could not be read when it was backed up"), "{r}");
+        assert_eq!(std::fs::read(dest.join("plan.txt")).unwrap(), b"version 1");
+    }
+
+    if !have_fuse() {
+        eprintln!("skipping online mount: no FUSE");
+        return;
+    }
+    let mnt = d.join("mnt");
+    std::fs::create_dir(&mnt).unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_ltoarc"))
+        .arg("--catalog")
+        .arg(d.join("cat.db"))
+        .arg("--sim")
+        .arg(d.join("world"))
+        .arg("--sim-only")
+        .args(["mount", "--online", "--session", &last])
+        .arg(&mnt)
+        .stderr(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let inner = mnt.join(file.strip_prefix("/").unwrap());
+    for _ in 0..200 {
+        if inner.exists() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    let (there, read) = (inner.exists(), std::fs::read(&inner));
+    let _ = Command::new("fusermount3").arg("-u").arg(&mnt).status();
+    let _ = child.wait();
+    assert!(there, "listed in the view of its session");
+    assert_eq!(read.as_ref().map_err(|e| e.raw_os_error()), Err(Some(5)), "EIO: {read:?}");
+}
+
+/// Blocks that cannot be read: `restore`, `cat` and an online mount take the data from another
+/// copy; where there is none, only the files hit fail, and `verify` names them.
+#[test]
+fn bad_blocks_and_other_copies() {
+    let tmp = tempfile::tempdir().unwrap();
+    let d = tmp.path();
+    let status = Command::new(env!("CARGO_BIN_EXE_ltoarc"))
+        .args(["sim", "create"])
+        .arg(d.join("world"))
+        .args(["--drive", "LTO-8", "--drive", "LTO-8", "--tapes", "DC8001L8..DC8002L8", "--capacity", &capacity(128)])
+        .status()
+        .unwrap();
+    assert!(status.success());
+    ok(d, &["hw", "scan"]);
+    ok(d, &["tape", "register"]);
+    let src = d.join("src");
+    std::fs::create_dir_all(src.join("small")).unwrap();
+    std::fs::write(src.join("big.bin"), noise(1, 20 << 20)).unwrap();
+    std::fs::write(src.join("other.bin"), noise(2, 12 << 20)).unwrap();
+    std::os::unix::fs::symlink("big.bin", src.join("link")).unwrap();
+    for i in 0..10u64 {
+        std::fs::write(src.join(format!("small/{i}.txt")), noise(100 + i, 3000)).unwrap();
+    }
+    let s = src.to_str().unwrap();
+    ok(d, &["backup", s, "--tape", "DC8001L8"]);
+    ok(d, &["copy", "--from", "DC8001L8", "--to", "DC8002L8", "--buffer", "8MiB"]);
+    // A block inside the last chunk of big.bin, on either cartridge.
+    let big = src.join("big.bin");
+    let block = |copy: i64| {
+        let cat = ltoarc_catalog::Catalog::open(&d.join("cat.db")).unwrap();
+        let path = cat.lookup_path(big.as_os_str().as_encoded_bytes()).unwrap().unwrap();
+        let o = cat.latest(path, Default::default()).unwrap().unwrap();
+        let last = cat.chunk_placements(o.id).unwrap().into_iter().filter(|c| c.placement.copy == copy).max_by_key(|c| c.chunk.seq).unwrap();
+        last.placement.block as u64 + 1
+    };
+    let (bad1, bad2) = (block(1), block(2));
+    // (The world is locked while a process has it open.)
+    let damage = |barcode: &str, blocks: &[u64]| ltoarc_device::sim::SimWorld::open(&d.join("world")).unwrap().set_bad_blocks(barcode, blocks.iter().copied()).unwrap();
+    damage("DC8001L8", &[bad1]);
+
+    let v = fails(d, &["verify", "DC8001L8"]);
+    assert!(v.contains(&format!("block {bad1} cannot be read")) && v.contains("it hits ") && v.contains("big.bin") && !v.contains("other.bin"), "{v}");
+    let restore = |dir: &str, extra: &[&str]| {
+        let to = d.join(dir).to_str().unwrap().to_string();
+        (d.join(dir), [&["restore", s, "--to", &to, "--strip-prefix", s][..], extra].concat().iter().map(|a| a.to_string()).collect::<Vec<_>>())
+    };
+    let run = |args: &[String], good: bool| {
+        let args: Vec<&str> = args.iter().map(|a| a.as_str()).collect();
+        if good { ok(d, &args) } else { fails(d, &args) }
+    };
+    let (dest, args) = restore("r1", &[]);
+    let r = run(&args, true);
+    assert!(r.contains("restored from DC8002L8 instead"), "{r}");
+    assert!(std::fs::read(dest.join("big.bin")).unwrap() == noise(1, 20 << 20), "big.bin differs");
+    assert!(!dest.join("big.bin.incomplete").exists());
+    let out = ltoarc(d, &["cat", big.to_str().unwrap()]);
+    assert!(out.status.success() && out.stdout == noise(1, 20 << 20), "{}", String::from_utf8_lossy(&out.stderr));
+    // One copy asked for: the file is an error, the others are there.
+    let (dest, args) = restore("r2", &["--copy", "1"]);
+    let r = run(&args, false);
+    assert!(r.contains("big.bin.incomplete") && !r.contains("DC8002L8"), "{r}");
+    assert!(!dest.join("big.bin").exists() && dest.join("big.bin.incomplete").exists());
+    assert!(std::fs::read(dest.join("other.bin")).unwrap() == noise(2, 12 << 20), "other.bin differs");
+    assert_eq!(std::fs::read(dest.join("small/7.txt")).unwrap(), noise(107, 3000));
+    assert_eq!(std::fs::read_link(dest.join("link")).unwrap(), Path::new("big.bin"));
+    // `cat` gives what comes before the damage, and fails.
+    let out = ltoarc(d, &["cat", big.to_str().unwrap(), "--copy", "1"]);
+    assert!(!out.status.success() && out.stdout.len() < 20 << 20 && noise(1, 20 << 20).starts_with(&out.stdout), "{} bytes", out.stdout.len());
+
+    if !have_fuse() {
+        eprintln!("skipping online mount: no FUSE");
+        return;
+    }
+    let mnt = d.join("mnt");
+    std::fs::create_dir(&mnt).unwrap();
+    let inner = mnt.join(src.strip_prefix("/").unwrap());
+    // Read all files through an online mount: what each gave, and what the mount said.
+    let mounted = || {
+        let log = d.join("mount.log");
+        let mut child = Command::new(env!("CARGO_BIN_EXE_ltoarc"))
+            .arg("--catalog")
+            .arg(d.join("cat.db"))
+            .arg("--sim")
+            .arg(d.join("world"))
+            .arg("--sim-only")
+            .args(["mount", "--online", "--cache", "64MiB"])
+            .arg(&mnt)
+            .stderr(std::fs::File::create(&log).unwrap())
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        for _ in 0..200 {
+            if inner.join("big.bin").exists() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        let got = ["big.bin", "other.bin", "small/7.txt"].map(|f| std::fs::read(inner.join(f)));
+        let _ = Command::new("fusermount3").arg("-u").arg(&mnt).status();
+        let _ = child.wait();
+        (got, std::fs::read_to_string(&log).unwrap_or_default())
+    };
+    let ([big1, other, small], log) = mounted();
+    assert!(big1.is_ok_and(|b| b == noise(1, 20 << 20)), "from the other copy\n{log}");
+    assert!(other.is_ok_and(|b| b == noise(2, 12 << 20)) && small.is_ok_and(|b| b == noise(107, 3000)), "{log}");
+    assert!(log.contains("DC8001L8: ") && log.contains("looking for other copies"), "{log}");
+    damage("DC8002L8", &[bad2]);
+    let ([big1, other, small], log) = mounted();
+    assert_eq!(big1.map(|b| b.len()).map_err(|e| e.raw_os_error()), Err(Some(5)), "EIO\n{log}");
+    assert!(other.is_ok_and(|b| b == noise(2, 12 << 20)) && small.is_ok_and(|b| b == noise(107, 3000)), "{log}");
+}
+
+/// Data an online mount could not read is tried again after a while: here a bad block that
+/// reads again later.
+#[test]
+fn online_mount_tries_failed_data_again() {
+    if !have_fuse() {
+        eprintln!("skipping online mount: no FUSE");
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let d = tmp.path();
+    world(d, &["LTO-8"], "DC0001L8", 128);
+    let src = d.join("src");
+    std::fs::create_dir_all(&src).unwrap();
+    let big = src.join("big.bin");
+    std::fs::write(&big, noise(1, 20 << 20)).unwrap();
+    ok(d, &["backup", src.to_str().unwrap(), "--tape", "DC0001L8"]);
+    let block = {
+        let cat = ltoarc_catalog::Catalog::open(&d.join("cat.db")).unwrap();
+        let path = cat.lookup_path(big.as_os_str().as_encoded_bytes()).unwrap().unwrap();
+        let o = cat.latest(path, Default::default()).unwrap().unwrap();
+        cat.chunk_placements(o.id).unwrap().last().unwrap().placement.block as u64 + 1
+    };
+    let damage = |blocks: &[u64]| ltoarc_device::sim::SimWorld::open(&d.join("world")).unwrap().set_bad_blocks("DC0001L8", blocks.iter().copied()).unwrap();
+    damage(&[block]);
+    let mnt = d.join("mnt");
+    std::fs::create_dir(&mnt).unwrap();
+    let mount = |retry: &str| {
+        let child = start(d, &["mount", "--online", "--cache", "64MiB", "--retry", retry, mnt.to_str().unwrap()], "mount.log");
+        let file = mnt.join(big.strip_prefix("/").unwrap());
+        wait_for("the mount", || file.exists());
+        (child, file)
+    };
+    let unmount = |mut child: std::process::Child| {
+        let _ = Command::new("fusermount3").arg("-u").arg(&mnt).status();
+        let _ = child.wait();
+        std::fs::read_to_string(d.join("mount.log")).unwrap_or_default()
+    };
+    let read = |file: &Path| std::fs::read(file).map(|b| b == noise(1, 20 << 20)).map_err(|e| e.raw_os_error());
+
+    // Not at once: the tape is not searched again for every read.
+    let (child, file) = mount("1h");
+    let first = read(&file);
+    damage(&[]);
+    let second = read(&file);
+    let log = unmount(child);
+    assert_eq!((first, second), (Err(Some(5)), Err(Some(5))), "{log}");
+
+    damage(&[block]);
+    let (child, file) = mount("1s");
+    let first = read(&file);
+    damage(&[]);
+    std::thread::sleep(std::time::Duration::from_millis(1500));
+    let second = read(&file);
+    let log = unmount(child);
+    assert_eq!((first, second), (Err(Some(5)), Ok(true)), "{log}");
 }
 
 /// Wear: a drive asking for cleaning is cleaned with the library's cleaning cartridge; a
@@ -1278,6 +1740,59 @@ fn online_mount_survives_abandoned_reads() {
     assert!(text.contains("readers stopped taking data"), "{text}");
 }
 
+/// A job that is stopped ends its step, still runs its post hooks, and records its end; a
+/// second stop ends a hook that hangs.
+#[test]
+fn stopped_job_runs_its_post_hooks() {
+    use std::os::unix::process::CommandExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let d = tmp.path();
+    world(d, &["LTO-8"], "DC0001L8", 64);
+    let p = |x: &str| d.join(x).display().to_string();
+    std::fs::write(
+        d.join("jobs.toml"),
+        format!(
+            r#"
+[job.dump]
+tape = "DC0001L8"
+streams = {{ slow = "touch {begun}; exec sleep 60" }}
+keep_fulls = 1
+post = ["touch {hangs}; exec sleep 60", 'echo "post $LTOARC_STATUS" >> {hooks}']
+"#,
+            begun = p("begun"),
+            hangs = p("hangs"),
+            hooks = p("hooks.log"),
+        ),
+    )
+    .unwrap();
+    let out = std::fs::File::create(d.join("job.log")).unwrap();
+    // In a process group of its own, as ltoarcd starts it.
+    let mut job = Command::new(env!("CARGO_BIN_EXE_ltoarc"))
+        .args(["--catalog", &p("cat.db"), "--sim", &p("world"), "--sim-only", "job", "--jobs", &p("jobs.toml"), "run", "dump"])
+        .env("XDG_CONFIG_HOME", d.join("config"))
+        .stdout(out.try_clone().unwrap())
+        .stderr(out)
+        .process_group(0)
+        .spawn()
+        .unwrap();
+    let stop = |job: &std::process::Child| assert_eq!(unsafe { libc::kill(-(job.id() as i32), libc::SIGTERM) }, 0);
+    let began = std::time::Instant::now();
+    wait_for("the step", || d.join("begun").exists());
+    stop(&job);
+    wait_for("the first post hook", || d.join("hangs").exists());
+    assert!(job.try_wait().unwrap().is_none(), "the job waits for its hook");
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    stop(&job);
+    let st = job.wait().unwrap();
+    let log = std::fs::read_to_string(d.join("job.log")).unwrap();
+    assert!(!st.success() && began.elapsed() < std::time::Duration::from_secs(50), "{log}");
+    assert_eq!(std::fs::read_to_string(d.join("hooks.log")).unwrap(), "post failed\n", "{log}");
+    assert!(log.contains("the job's post hooks still run") && log.contains("job       dump failed: stopped"), "{log}");
+    assert!(!log.contains("step      ltoarc expire"), "nothing more is started: {log}");
+    let runs = ok(d, &["job", "--jobs", &p("jobs.toml"), "runs", "dump"]);
+    assert!(runs.contains("failed") && runs.contains("stopped"), "{runs}");
+}
+
 /// The harness: jobs run with hooks, levels, retention, a catalog copy and notifications;
 /// a failing job still runs its post hook and is reported; ltoarcd runs a job on request
 /// and answers on its socket.
@@ -1323,6 +1838,10 @@ post = ['echo "post $LTOARC_STATUS" >> {hooks}']
 tape = "DC8001L8..DC8003L8"
 streams = {{ tarred = "tar -C {src} -cf - ." }}
 
+[job.half]
+tape = "DC8001L8..DC8003L8"
+streams = {{ half = "echo half; exit 1" }}
+
 [job.broken]
 sources = ["/no/such/dir"]
 tape = "DC8001L8..DC8003L8"
@@ -1341,6 +1860,9 @@ per_run = 1
         hooks = p("hooks.log"),
     );
     std::fs::write(d.join("jobs.toml"), jobs).unwrap();
+    // A job whose log cannot be written, so that the daemon cannot start it.
+    std::fs::create_dir_all(d.join("state/logs")).unwrap();
+    std::fs::write(d.join("state/logs/broken"), "in the way").unwrap();
     let j = p("jobs.toml");
     let first = ok(d, &["--jobs", &j, "job", "run", "data"]);
     assert!(first.contains("(complete, full)") && first.contains("job       data ok"), "{first}");
@@ -1382,6 +1904,10 @@ per_run = 1
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
     assert!(ok(d, &["--jobs", &j, "daemon", "status"]).contains("dump"));
+    assert!(ok(d, &["--jobs", &j, "daemon", "trigger", "broken"]).contains("queued broken"));
+    wait_for("the start that fails to be recorded", || ok(d, &["--jobs", &j, "job", "runs", "broken"]).contains("could not start"));
+    wait_for("its notification", || std::fs::read_to_string(d.join("notes.log")).unwrap().matches("failed broken").count() == 2);
+    // The daemon goes on.
     assert!(ok(d, &["--jobs", &j, "daemon", "trigger", "dump"]).contains("queued dump"));
     let mut done = false;
     for _ in 0..600 {
@@ -1392,9 +1918,22 @@ per_run = 1
         std::thread::sleep(std::time::Duration::from_millis(100));
     }
     let log = ok(d, &["--jobs", &j, "daemon", "log", "dump"]);
+    // A run that ends incomplete is neither ok nor failed.
+    ok(d, &["--jobs", &j, "daemon", "trigger", "half"]);
+    let mut half = String::new();
+    for _ in 0..600 {
+        half = ok(d, &["--jobs", &j, "daemon", "status"]);
+        if half.contains("incomplete: could not read /.ltoarc/streams/half/half") && !half.contains("running since") {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
     assert!(ok(d, &["--jobs", &j, "daemon", "stop"]).contains("stopping"));
     let _ = daemon.wait();
     assert!(done, "dump never finished:\n{log}");
+    assert!(half.contains("incomplete: could not read /.ltoarc/streams/half/half"), "{half}");
+    let dlog = std::fs::read_to_string(d.join("daemon.log")).unwrap();
+    assert!(dlog.contains("dump finished (ok)") && dlog.contains("half finished (incomplete)"), "{dlog}");
     assert!(log.contains("/.ltoarc/streams/dump/tarred"), "{log}");
     let tarred = Command::new(env!("CARGO_BIN_EXE_ltoarc"))
         .arg("--catalog")
@@ -1406,6 +1945,17 @@ per_run = 1
         .unwrap();
     assert!(tarred.status.success());
     assert!(tarred.stdout.windows(5).any(|w| w == b"a.bin"), "the archived tar holds a.bin");
+
+    // What says what is saved is the owner's alone.
+    let runs = |job: &str| std::fs::read_dir(d.join("state/logs").join(job)).unwrap().map(|e| e.unwrap().path());
+    let mut private = vec![d.join("cat.db"), d.join("catalog-copy.db"), d.join("state/logs/dump")];
+    private.extend(runs("dump").chain(runs("half")));
+    assert!(private.len() >= 5, "{private:?}");
+    for p in private {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&p).unwrap().permissions().mode();
+        assert_eq!(mode & 0o077, 0, "{}: {mode:o}", p.display());
+    }
 }
 
 /// Open ranges and the capacity plan: which cartridges of DC8001.. a session of known size
@@ -1456,6 +2006,22 @@ fn open_ranges_plan_and_overwrite() {
     let gone = fails(d, &["restore", small.to_str().unwrap(), "--to", d.join("r").to_str().unwrap()]);
     assert!(gone.contains("nothing archived") || gone.contains("not in the catalog"), "{gone}");
     ok(d, &["verify", "DC8001L8"]);
+
+    // What a session goes on to when it needs more room than planned is spelled out too, and so
+    // are files of other sessions that refer to data on the cartridges.
+    let docs = d.join("docs");
+    std::fs::create_dir_all(docs.join("a")).unwrap();
+    std::fs::write(docs.join("a/moved.bin"), noise(9, 300_000)).unwrap();
+    let job = |level: &str, tape: &str| ok(d, &["backup", docs.to_str().unwrap(), "--job", "docs", "--level", level, "--tape", tape]);
+    job("full", "DC8004L8");
+    std::fs::rename(docs.join("a"), docs.join("b")).unwrap();
+    let i = job("incremental", "DC8005L8");
+    assert!(i.contains("by ref.   1 files"), "{i}");
+    let plan = ok(d, &["backup", small.to_str().unwrap(), "--tape", "DC8004L8,DC8005L8", "--plan", "scan", "--overwrite", "--dry-run"]);
+    let (first, then) = plan.split_once("overwrite these too, if the session needs more room than planned:").unwrap_or_else(|| panic!("{plan}"));
+    assert!(first.contains("DC8004L8: 1 session(s)") && first.contains("WARNING   1 session(s) would be lost: no other copy holds them"), "{plan}");
+    assert!(first.contains("WARNING   1 file(s) of 1 other session(s) would lose their data: they refer to what is on these cartridges"), "{plan}");
+    assert!(then.contains("DC8005L8: 1 session(s)") && then.contains("WARNING   1 session(s) would be lost then"), "{plan}");
 }
 
 /// --delete-source moves the files to tape: once the session is complete they are deleted
@@ -1495,7 +2061,7 @@ fn delete_source_after_a_complete_session() {
     }
     // A session that ends partial deletes nothing.
     std::fs::write(src.join("big.bin"), noise(3, 90 << 20)).unwrap();
-    let out = ok(d, &["backup", s, "--tape", "DC8002L8", "--delete-source"]);
+    let out = incomplete(d, &["backup", s, "--tape", "DC8002L8", "--delete-source"]);
     assert!(out.contains("deleted   nothing: the session is partial"), "{out}");
     assert!(src.join("big.bin").exists());
 }
@@ -1595,6 +2161,43 @@ fn web_interface_runs_a_restore() {
     assert!(tree["files"] == 1 && tree["sessions"].as_array().unwrap().len() == 1 && tree["tapes"][0]["barcode"] == "DC8001L8" && tree["last_backup"].as_i64().is_some(), "{tree}");
     let (_, body) = http(&addr, "GET", &format!("/api/stat?path={}", enc(&src.join("f.bin"))), t, None);
     assert!(body.contains("\"backed_up\"") && body.contains("\"session_short\""), "{body}");
+    // A browser logs in with the token and gets an id of its own, good until it logs out; the
+    // token itself is no cookie.
+    let ask = |rq: String| {
+        let mut s = std::net::TcpStream::connect(&addr).unwrap();
+        std::io::Write::write_all(&mut s, rq.as_bytes()).unwrap();
+        let mut out = String::new();
+        std::io::Read::read_to_string(&mut s, &mut out).unwrap();
+        out
+    };
+    let with = |cookie: &str| ask(format!("GET /api/jobs HTTP/1.1\r\nHost: {addr}\r\nCookie: other=1; ltoarc={cookie}\r\nConnection: close\r\n\r\n"));
+    let post = |path: &str, cookie: &str, body: &str| ask(format!("POST {path} HTTP/1.1\r\nHost: {addr}\r\nCookie: ltoarc={cookie}\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}", body.len()));
+    assert!(post("/api/login", "", r#"{"token":"wrong"}"#).starts_with("HTTP/1.1 401"));
+    let login = || {
+        let r = post("/api/login", "", &format!(r#"{{"token":"{}"}}"#, token.trim()));
+        assert!(r.starts_with("HTTP/1.1 200") && r.contains("HttpOnly; SameSite=Strict") && !r.contains(token.trim()), "{r}");
+        r.split("Set-Cookie: ltoarc=").nth(1).unwrap().split(';').next().unwrap().to_string()
+    };
+    let (one, two) = (login(), login());
+    assert!(with(&one).starts_with("HTTP/1.1 200") && with(&two).starts_with("HTTP/1.1 200"));
+    assert!(with(token.trim()).starts_with("HTTP/1.1 401"));
+    assert!(post("/api/logout", &one, "").contains("Max-Age=0"));
+    assert!(with(&one).starts_with("HTTP/1.1 401"), "a copy of the cookie is of no use after the logout");
+    assert!(with(&two).starts_with("HTTP/1.1 200"), "others stay logged in");
+    // Clients without a token that claim a body and never send it: larger than there is memory
+    // for, or enough of them to have kept every worker waiting.
+    assert!(ask("POST /api/login HTTP/1.1\r\nConnection: close\r\nContent-Length: 900000000000000000\r\n\r\n".into()).starts_with("HTTP/1.1 401"));
+    let stuck: Vec<_> = (0..8)
+        .map(|_| {
+            let mut s = std::net::TcpStream::connect(&addr).unwrap();
+            std::io::Write::write_all(&mut s, b"POST /api/login HTTP/1.1\r\nContent-Length: 2000\r\n\r\n").unwrap();
+            s
+        })
+        .collect();
+    let t0 = std::time::Instant::now();
+    assert_eq!(http(&addr, "GET", "/api/overview", t, None).0, 200);
+    assert!(t0.elapsed() < std::time::Duration::from_secs(5), "{:?}", t0.elapsed());
+    drop(stuck);
     // A change needs the header a page on another site cannot send.
     let mut s = std::net::TcpStream::connect(&addr).unwrap();
     std::io::Write::write_all(&mut s, format!("POST /api/task HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {}\r\nConnection: close\r\nContent-Length: 2\r\n\r\n{{}}", token.trim()).as_bytes()).unwrap();
@@ -1686,6 +2289,22 @@ fn web_interface_runs_a_restore() {
     }
     assert_eq!(log["run"]["status"], "ok", "{log}");
     assert!(ok(d, &["tape", "list"]).lines().any(|l| l.starts_with("DC8002L8") && l.contains("lib1 slot 7")));
+    // A backup its cartridge has no room for ends incomplete, and says why.
+    std::fs::write(src.join("big.bin"), noise(6, 90 << 20)).unwrap();
+    let req = format!(r#"{{"kind":"backup","sources":["{}"],"tape":"DC8002L8","level":"full"}}"#, src.display());
+    let (code, body) = http(&addr, "POST", "/api/task", t, Some(&req));
+    assert_eq!(code, 200, "{body}");
+    let id = serde_json::from_str::<serde_json::Value>(&body).unwrap()["run"].as_i64().unwrap();
+    for _ in 0..300 {
+        let (_, b) = http(&addr, "GET", &format!("/api/log?run={id}"), t, None);
+        log = serde_json::from_str(&b).unwrap();
+        if log["running"] == false && log["run"]["status"] != "running" {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+    assert_eq!(log["run"]["status"], "incomplete", "{log}");
+    assert_eq!(log["run"]["summary"], "incomplete: the session is partial: the tape set ran out of cartridges", "{log}");
     let (_, runs) = http(&addr, "GET", "/api/runs?job=@restore", t, None);
     assert!(runs.contains("restore ") && runs.contains("\"ok\""), "{runs}");
     // Asking the daemon opens no catalog (this one names none, and must not touch the user's).
@@ -1720,7 +2339,7 @@ fn resume_continues_a_partial_session() {
     }
     let s = src.to_str().unwrap();
     assert!(fails(d, &["backup", s, "--tape", "DC8001L8", "--resume"]).contains("nothing to resume"));
-    let first = ok(d, &["backup", s, "--tape", "DC8001L8"]);
+    let first = incomplete(d, &["backup", s, "--tape", "DC8001L8"]);
     assert!(first.contains("(partial, full)"), "{first}");
     let plan = ok(d, &["backup", s, "--tape", "DC8002L8..DC8003L8", "--plan", "scan", "--dry-run"]);
     assert!(plan.contains("ended partial") && plan.contains("--resume would save only what it lacks"), "{plan}");
@@ -1732,5 +2351,554 @@ fn resume_continues_a_partial_session() {
     ok(d, &["restore", s, "--to", dest.to_str().unwrap(), "--strip-prefix", d.to_str().unwrap()]);
     for i in 0..3u64 {
         assert_eq!(std::fs::read(dest.join(format!("src/f{i}.bin"))).unwrap(), noise(10 + i, 30 << 20));
+    }
+}
+
+/// A job whose tape set runs out: the run is recorded and notified as incomplete, nothing
+/// expires after it, and it is not the {prev_run} of the next one.
+#[test]
+fn incomplete_job_expires_nothing() {
+    let tmp = tempfile::tempdir().unwrap();
+    let d = tmp.path();
+    world(d, &["LTO-8"], "DC0001L8..DC0004L8", 64);
+    let src = d.join("src");
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::write(src.join("a.bin"), noise(1, 3 << 20)).unwrap();
+    let j = d.join("jobs.toml");
+    let jobs = |tape: &str| {
+        let text = format!(
+            r#"
+[notify]
+command = 'echo "$LTOARC_EVENT $LTOARC_TITLE: $LTOARC_MESSAGE" >> {notes}'
+
+[job.data]
+sources = ["{src}"]
+tape = "{tape}"
+keep_fulls = 1
+pre = ["echo pre {{run}} prev={{prev_run}} >> {hooks}"]
+post = ['echo "post $LTOARC_STATUS" >> {hooks}']
+"#,
+            notes = d.join("notes.log").display(),
+            src = src.display(),
+            hooks = d.join("hooks.log").display(),
+        );
+        std::fs::write(&j, text).unwrap();
+    };
+    let run = ["--jobs", j.to_str().unwrap(), "job", "run", "data"];
+    let hooks = || std::fs::read_to_string(d.join("hooks.log")).unwrap().lines().map(str::to_string).collect::<Vec<_>>();
+    let live = || ltoarc_catalog::Catalog::open(&d.join("cat.db")).unwrap().job_sessions("data").unwrap().into_iter().map(|s| s.status).collect::<Vec<_>>();
+    jobs("DC0001L8");
+    ok(d, &run);
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    for i in 0..3u64 {
+        std::fs::write(src.join(format!("big{i}.bin")), noise(10 + i, 30 << 20)).unwrap();
+    }
+    jobs("DC0002L8");
+    let cut = incomplete(d, &run);
+    let why = "the session is partial: the tape set ran out of cartridges";
+    assert!(cut.contains(&format!("skipped   retention, as the backup is incomplete: {why}")), "{cut}");
+    assert!(cut.contains("job       data incomplete: the session is partial") && cut.contains("incomplete: job data"), "{cut}");
+    assert!(cut.contains("put back  DC0002L8 in"), "the usual end of a backup comes first: {cut}");
+    assert_eq!(live(), ["complete", "partial"], "nothing expired");
+    let runs = ok(d, &["--jobs", j.to_str().unwrap(), "job", "runs", "data"]);
+    assert!(runs.contains(" incomplete ") && runs.contains(why), "{runs}");
+    // Sent although `on` is not set; `done` is not.
+    let notes = std::fs::read_to_string(d.join("notes.log")).unwrap();
+    assert!(notes.starts_with(&format!("incomplete ltoarc data: incomplete: {why}; session")) && notes.lines().count() == 1, "{notes}");
+
+    // With cartridges enough, the next run follows the first one, and retention runs.
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    jobs("DC0003L8..DC0004L8");
+    ok(d, &run);
+    let h = hooks();
+    let first = h[0].split_whitespace().nth(1).unwrap();
+    assert_eq!((h[1].as_str(), h[3].as_str(), h[5].as_str()), ("post ok", "post incomplete", "post ok"), "{h:?}");
+    assert!(h[2].ends_with(&format!("prev={first}")) && h[4].ends_with(&format!("prev={first}")), "{h:?}");
+    assert_eq!(live(), ["complete"], "the third run's session replaces the others");
+}
+
+/// A job with --dry-run among its args saves nothing, so it is not a successful run: nothing
+/// expires, no catalog copy is made, and the next run's {prev_run} is the one before.
+#[test]
+fn planned_job_expires_nothing() {
+    let tmp = tempfile::tempdir().unwrap();
+    let d = tmp.path();
+    world(d, &["LTO-8"], "DC0001L8..DC0002L8", 64);
+    let src = d.join("src");
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::write(src.join("a.bin"), noise(1, 1 << 20)).unwrap();
+    let j = d.join("jobs.toml");
+    let jobs = |more: &str| {
+        let text = format!(
+            r#"
+[daemon]
+catalog_copy = "{copy}"
+
+[notify]
+on = ["done"]
+command = 'echo "$LTOARC_EVENT $LTOARC_TITLE" >> {notes}'
+
+[job.data]
+sources = ["{src}"]
+tape = "DC0001L8"
+pre = ["echo {{run}} prev={{prev_run}} >> {hooks}"]
+post = ['echo "$LTOARC_STATUS" >> {hooks}']
+{more}
+
+[job.twice]
+kind = "copy"
+from = "DC0001L8"
+to = "DC0002L8"
+args = ["--dry-run"]
+"#,
+            copy = d.join("copy.db").display(),
+            notes = d.join("notes.log").display(),
+            src = src.display(),
+            hooks = d.join("hooks.log").display(),
+        );
+        std::fs::write(&j, text).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+    };
+    let job = |args: &[&str]| ok(d, &[&["--jobs", j.to_str().unwrap(), "job"], args].concat());
+    let live = || ltoarc_catalog::Catalog::open(&d.join("cat.db")).unwrap().job_sessions("data").unwrap().len();
+    for _ in 0..2 {
+        jobs("");
+        job(&["run", "data"]);
+    }
+    assert_eq!(live(), 2);
+    std::fs::remove_file(d.join("copy.db")).unwrap();
+    jobs("keep_fulls = 1\nargs = [\"--dry-run\", \"--plan\", \"scan\"]");
+    let out = job(&["run", "data"]);
+    assert!(out.contains("about 1.0 MB to write") && out.contains("job       data planned: nothing written"), "{out}");
+    assert_eq!(live(), 2, "nothing saved, nothing expired");
+    assert!(job(&["run", "twice"]).contains("job       twice planned: nothing written"));
+    assert!(!d.join("copy.db").exists());
+    assert!(job(&["runs", "data"]).contains(" planned "));
+    jobs("keep_fulls = 1");
+    job(&["run", "data"]);
+    assert_eq!(live(), 1, "the run that saved something makes the others expire");
+    assert!(d.join("copy.db").exists());
+    let h: Vec<String> = std::fs::read_to_string(d.join("hooks.log")).unwrap().lines().map(str::to_string).collect();
+    let second = h[2].split_whitespace().next().unwrap();
+    assert_eq!((h[1].as_str(), h[3].as_str(), h[5].as_str(), h[7].as_str()), ("ok", "ok", "planned", "ok"), "{h:?}");
+    assert!(h[4].ends_with(&format!("prev={second}")) && h[6].ends_with(&format!("prev={second}")), "{h:?}");
+    let notes = std::fs::read_to_string(d.join("notes.log")).unwrap();
+    assert!(notes.contains("done ltoarc data: planned") && notes.contains("done ltoarc data: ok"), "{notes}");
+}
+
+/// What a backup could not read makes it incomplete, though the session is complete; sockets
+/// and the like do not. Such files are not deleted from the source either.
+#[test]
+fn unreadable_sources_make_a_backup_incomplete() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let d = tmp.path();
+    world(d, &["LTO-8"], "DC0001L8", 64);
+    let src = d.join("src");
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::write(src.join("a.txt"), b"fine").unwrap();
+    let _socket = std::os::unix::net::UnixListener::bind(src.join("sock")).unwrap();
+    let s = src.to_str().unwrap();
+    ok(d, &["backup", s, "--tape", "DC0001L8"]);
+    // A stream whose command fails.
+    let out = incomplete(d, &["backup", s, "--tape", "DC0001L8", "--stream", "/dump=echo part; exit 1"]);
+    assert!(out.contains("(complete, full)") && out.contains("could not read: /dump"), "{out}");
+    assert!(out.ends_with("incomplete: could not read /dump\n"), "{out}");
+    // Files and directories without permission (root reads them all the same).
+    let lock = |name: &str, mode: u32| std::fs::set_permissions(src.join(name), std::fs::Permissions::from_mode(mode)).unwrap();
+    std::fs::write(src.join("secret.txt"), b"not for all").unwrap();
+    std::fs::create_dir(src.join("vault")).unwrap();
+    std::fs::write(src.join("vault/x"), b"x").unwrap();
+    lock("secret.txt", 0);
+    lock("vault", 0);
+    if std::fs::read(src.join("secret.txt")).is_err() {
+        let plan = ok(d, &["backup", s, "--tape", "DC0001L8", "--plan", "scan", "--dry-run"]);
+        assert!(!plan.contains("incomplete"), "{plan}");
+        let out = incomplete(d, &["backup", s, "--tape", "DC0001L8", "--delete-source"]);
+        assert!(out.contains("(complete, full)"), "{out}");
+        assert!(out.contains(&format!("incomplete: could not read {s}/secret.txt, {s}/vault")), "{out}");
+        assert!(!src.join("a.txt").exists() && src.join("secret.txt").exists(), "{out}");
+    }
+    lock("vault", 0o700);
+    assert!(src.join("vault/x").exists());
+}
+
+/// A file whose data no longer matches the digest in its xattr: the backup is incomplete, and
+/// --delete-source leaves that file alone.
+#[test]
+fn hash_mismatch_makes_a_backup_incomplete() {
+    let tmp = tempfile::tempdir().unwrap();
+    let d = tmp.path();
+    world(d, &["LTO-8"], "DC0001L8", 64);
+    let src = d.join("src");
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::write(src.join("good.txt"), b"as it was").unwrap();
+    let bad = src.join("bad.txt");
+    std::fs::write(&bad, b"as it was").unwrap();
+    if ltoarc_engine::meta::set_xattr(&bad, b"user.ltoarc.test", b"1").is_err() {
+        return; // no user xattrs on this filesystem
+    }
+    let s = src.to_str().unwrap();
+    ok(d, &["backup", s, "--tape", "DC0001L8", "--write-back"]);
+    // Changed behind the filesystem's back: same size and modification time.
+    let t = ltoarc_engine::meta::mtime_ns(&std::fs::metadata(&bad).unwrap());
+    std::fs::write(&bad, b"as it IS!").unwrap();
+    ltoarc_engine::meta::set_times(&bad, t, t).unwrap();
+    let out = incomplete(d, &["backup", s, "--tape", "DC0001L8", "--hash-mode", "verify", "--delete-source"]);
+    assert!(out.contains("HASH MISMATCH: ") && out.ends_with("incomplete: 1 hash mismatch(es)\n"), "{out}");
+    assert!(out.contains("deleted   1 files") && out.contains("; 1 kept"), "{out}");
+    assert!(bad.exists() && !src.join("good.txt").exists());
+}
+
+/// What an earlier session lost to a cartridge being overwritten is saved again by the next
+/// one, so --delete-source may delete it.
+#[test]
+fn incremental_saves_again_what_an_overwritten_cartridge_held() {
+    let tmp = tempfile::tempdir().unwrap();
+    let d = tmp.path();
+    world(d, &["LTO-8"], "DC0001L8..DC0004L8", 64);
+    let src = d.join("src");
+    std::fs::create_dir_all(&src).unwrap();
+    for i in 0..3u64 {
+        std::fs::write(src.join(format!("big{i}.bin")), noise(i, 40 << 20)).unwrap();
+    }
+    let s = src.to_str().unwrap();
+    let out = ok(d, &["backup", s, "--tape", "DC0001L8..DC0003L8", "--job", "j"]);
+    assert!(out.contains("tape      DC0002L8 blocks"), "{out}");
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    std::fs::write(src.join("new.txt"), b"new").unwrap();
+    let again = ["backup", s, "--tape", "DC0001L8,DC0004L8", "--job", "j", "--level", "incremental", "--overwrite", "--yes", "--delete-source"];
+    let out = ok(d, &again);
+    assert!(out.contains("again     ") && out.contains("have lost their data"), "{out}");
+    assert!(out.contains("(complete, incremental after") && out.contains("entries   3 files") && out.contains("deleted   4 files"), "{out}");
+    let dest = d.join("dest");
+    ok(d, &["restore", s, "--to", dest.to_str().unwrap(), "--strip-prefix", d.to_str().unwrap()]);
+    for i in 0..3u64 {
+        assert!(std::fs::read(dest.join(format!("src/big{i}.bin"))).unwrap() == noise(i, 40 << 20), "big{i}.bin");
+    }
+}
+
+/// An incremental session does not build on, nor refer to, what is only on cartridges it may
+/// overwrite further on.
+#[test]
+fn overwriting_the_chain_saves_everything_again() {
+    let tmp = tempfile::tempdir().unwrap();
+    let d = tmp.path();
+    world(d, &["LTO-8"], "DC0001L8..DC0003L8", 64);
+    let src = d.join("src");
+    std::fs::create_dir_all(src.join("sub")).unwrap();
+    std::fs::write(src.join("sub/empty"), b"").unwrap();
+    std::os::unix::fs::symlink("big0.bin", src.join("link")).unwrap();
+    for i in 0..2u64 {
+        std::fs::write(src.join(format!("big{i}.bin")), noise(i, 40 << 20)).unwrap();
+    }
+    let s = src.to_str().unwrap();
+    ok(d, &["backup", s, "--tape", "DC0001L8..DC0002L8", "--job", "j"]);
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    let run = ["backup", s, "--tape", "DC0001L8..DC0002L8", "--job", "j", "--level", "incremental", "--overwrite", "--yes"];
+    let out = ok(d, &run);
+    assert!(out.contains("again     1 earlier session(s) of the job") && out.contains("(complete, full)"), "{out}");
+    assert!(out.contains("no full session to build on") && out.contains("tape      DC0002L8 blocks"), "{out}");
+    let dest = d.join("dest");
+    ok(d, &["restore", s, "--to", dest.to_str().unwrap(), "--strip-prefix", d.to_str().unwrap()]);
+    let diff = Command::new("diff").args(["-r", "--no-dereference"]).arg(&src).arg(dest.join("src")).output().unwrap();
+    assert!(diff.status.success(), "{}", String::from_utf8_lossy(&diff.stdout));
+
+    // The same content elsewhere: referred to on a cartridge that stays, not on one to go.
+    let twin = d.join("twin");
+    std::fs::create_dir_all(&twin).unwrap();
+    std::fs::copy(src.join("big1.bin"), twin.join("copy.bin")).unwrap();
+    let t = twin.to_str().unwrap();
+    let refers = ok(d, &["backup", t, "--tape", "DC0003L8", "--dedup", "all", "--job", "k"]);
+    assert!(refers.contains("by ref.   1 files"), "{refers}");
+    let out = ok(d, &["backup", t, "--tape", "DC0003L8,DC0001L8..DC0002L8", "--dedup", "all", "--job", "k", "--overwrite", "--yes"]);
+    assert!(!out.contains("by ref.") && !out.contains("DC0001L8 blocks"), "{out}");
+
+    // Nothing to resume once its cartridges are overwritten.
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    incomplete(d, &["backup", s, "--tape", "DC0003L8", "--job", "r"]);
+    let no = fails(d, &["backup", s, "--tape", "DC0003L8", "--job", "r", "--resume", "--overwrite", "--yes"]);
+    assert!(no.contains("only on cartridges that would be overwritten"), "{no}");
+}
+
+/// A folder that is empty because its disk is not mounted: what the disk held is not recorded
+/// as deleted, and the backup is incomplete. (The disk is a folder on another filesystem, put
+/// in its place by --map.)
+#[test]
+fn unmounted_disks_do_not_count_as_emptied() {
+    use std::os::unix::fs::MetadataExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let d = tmp.path();
+    let Ok(shm) = tempfile::tempdir_in("/dev/shm") else { return };
+    if std::fs::metadata(shm.path()).unwrap().dev() == std::fs::metadata(d).unwrap().dev() {
+        eprintln!("skipped: /dev/shm is not another filesystem");
+        return;
+    }
+    let disk = shm.path().canonicalize().unwrap().join("disk");
+    let src = d.canonicalize().unwrap().join("src");
+    std::fs::create_dir_all(disk.join("sub")).unwrap();
+    std::fs::create_dir_all(src.join("emptied")).unwrap();
+    std::fs::write(disk.join("sub/a.txt"), b"on the disk").unwrap();
+    std::fs::write(src.join("emptied/b.txt"), b"to be deleted").unwrap();
+    std::fs::write(src.join("c.txt"), b"stays").unwrap();
+    world(d, &["LTO-8"], "DC0001L8", 64);
+    let (s, k) = (src.to_str().unwrap().to_string(), disk.to_str().unwrap().to_string());
+    let at = format!("{s}/disk");
+    let map = format!("{k}={at}");
+    let backup = |sources: &[&str], more: &[&str]| -> Vec<String> {
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        ["backup"].iter().chain(sources).chain(&["--tape", "DC0001L8", "--job", "j"]).chain(more).map(|a| a.to_string()).collect()
+    };
+    let there = |path: &str| ltoarc(d, &["ls", path]).status.success();
+    fn run(f: fn(&Path, &[&str]) -> String, d: &Path, args: Vec<String>) -> String {
+        f(d, &args.iter().map(String::as_str).collect::<Vec<_>>())
+    }
+    run(ok, d, backup(&[&s, &k], &["--map", &map]));
+    assert!(there(&format!("{at}/sub/a.txt")));
+
+    // Without the disk: at any level. A folder that was really emptied is as it is.
+    std::fs::create_dir(src.join("disk")).unwrap();
+    std::fs::remove_file(src.join("emptied/b.txt")).unwrap();
+    let out = run(incomplete, d, backup(&[&s], &["--level", "incremental"]));
+    assert!(out.contains(&format!("not mounted: {at}: ")) && out.ends_with(&format!("incomplete: not mounted: {at}\n")), "{out}");
+    assert!(out.contains("deleted   1 entries"), "only emptied/b.txt: {out}");
+    assert!(there(&format!("{at}/sub/a.txt")) && !there(&format!("{s}/emptied/b.txt")));
+    let out = run(incomplete, d, backup(&[&s], &["--delete-source"]));
+    assert!(out.contains("(complete, full)") && out.contains(&format!("not mounted: {at}")), "{out}");
+    assert!(src.join("disk").exists(), "the mount point is not deleted from the source");
+    assert!(there(&format!("{at}/sub/a.txt")));
+
+    // Mounted again: as if nothing had happened.
+    std::fs::remove_dir(src.join("disk")).unwrap();
+    run(ok, d, backup(&[&s, &k], &["--map", &map, "--level", "incremental"]));
+    // The disk as the only source.
+    std::fs::create_dir(src.join("disk")).unwrap();
+    let out = run(incomplete, d, backup(&[&at], &["--level", "incremental"]));
+    assert!(out.contains(&format!("incomplete: not mounted: {at}")) && !out.contains("deleted  "), "{out}");
+    // Gone for good: the folder removed.
+    std::fs::remove_dir(src.join("disk")).unwrap();
+    let out = run(ok, d, backup(&[&s], &["--level", "incremental"]));
+    assert!(out.contains("deleted   "), "{out}");
+    assert!(!there(&format!("{at}/sub/a.txt")));
+    std::fs::create_dir(src.join("disk")).unwrap();
+    run(ok, d, backup(&[&s], &["--level", "incremental"]));
+}
+
+/// Starts `ltoarc ARGS` beside the test, with what it says in `log`.
+fn start(dir: &Path, args: &[&str], log: &str) -> std::process::Child {
+    let out = std::fs::File::create(dir.join(log)).unwrap();
+    Command::new(env!("CARGO_BIN_EXE_ltoarc"))
+        .arg("--catalog")
+        .arg(dir.join("cat.db"))
+        .arg("--sim")
+        .arg(dir.join("world"))
+        .arg("--sim-only")
+        .args(args)
+        .env("XDG_CONFIG_HOME", dir.join("config"))
+        .stdout(out.try_clone().unwrap())
+        .stderr(out)
+        .spawn()
+        .unwrap()
+}
+
+/// What `start`ed command `p` said, once it is done (it has to succeed).
+fn finish(dir: &Path, mut p: std::process::Child, log: &str) -> String {
+    let st = p.wait().unwrap();
+    let text = std::fs::read_to_string(dir.join(log)).unwrap();
+    assert!(st.success(), "{log} failed:\n{text}");
+    text
+}
+
+fn wait_for(what: &str, mut there: impl FnMut() -> bool) {
+    for _ in 0..1200 {
+        if there() {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    panic!("waited too long for {what}");
+}
+
+/// Whether a process waits for a drive of the simulated library.
+fn someone_waits(dir: &Path) -> bool {
+    std::fs::read_dir(dir.join("world/locks")).unwrap().flatten().any(|e| e.file_name().to_string_lossy().starts_with("wait-"))
+}
+
+/// Where the catalog has cartridge `bc`: "slot 4", "drive lto8-1", ...
+fn place(dir: &Path, bc: &str) -> String {
+    let list = ok(dir, &["tape", "list"]);
+    let l = list.lines().find(|l| l.starts_with(bc)).unwrap_or_else(|| panic!("{bc} not in {list}"));
+    let at = l.split("lib1 ").nth(1).map_or("-", |r| r.split("  ").next().unwrap());
+    at.trim_start_matches('(').trim_end_matches(')').to_string()
+}
+
+/// A library with `drives` LTO-8 drives and two cartridges with a barcode (DC8001L8 in slot 1,
+/// DC8002L8 in slot 2) and two without (NOLAB4 in slot 4, NOLAB6 in slot 6).
+fn shared_library(d: &Path, drives: usize) {
+    let spec = d.join("spec.toml");
+    let cap = capacity(64);
+    let drives = vec![r#"{ generation = "LTO-8" }"#; drives].join(", ");
+    std::fs::write(
+        &spec,
+        format!(
+            r#"
+        [[libraries]]
+        name = "lib1"
+        slots = 8
+        ie_slots = 1
+        drives = [{drives}]
+        tapes = [
+          {{ barcode = "DC8001L8", cartridge = "LTO-8", capacity = {cap}, slot = 0 }},
+          {{ barcode = "DC8002L8", cartridge = "LTO-8", capacity = {cap}, slot = 1 }},
+          {{ cartridge = "LTO-8", capacity = {cap}, slot = 3 }},
+          {{ cartridge = "LTO-8", capacity = {cap}, slot = 5 }},
+        ]
+        "#
+        ),
+    )
+    .unwrap();
+    let st = Command::new(env!("CARGO_BIN_EXE_ltoarc")).args(["sim", "create"]).arg(d.join("world")).arg("--spec").arg(&spec).status().unwrap();
+    assert!(st.success());
+    ok(d, &["hw", "scan"]);
+    ok(d, &["tape", "register"]);
+    ok(d, &["tape", "register", "--slot", "4", "--name", "NOLAB4", "--generation", "LTO-8"]);
+    ok(d, &["tape", "register", "--slot", "6", "--name", "NOLAB6", "--generation", "LTO-8"]);
+    let src = d.join("src");
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::write(src.join("a.bin"), noise(7, 1 << 20)).unwrap();
+}
+
+/// One process backs up what command `data` puts out to `first` (with `more` options), holding
+/// the only drive until another one, running `args`, waits for it. The first has to succeed;
+/// returns what both said, and whether the second succeeded.
+fn one_waits_for_the_other(d: &Path, data: &str, first: &str, more: &[&str], args: &[&str]) -> (String, String, bool) {
+    let (begun, go) = (d.join("begun"), d.join("go"));
+    let _ = std::fs::remove_file(&begun);
+    let _ = std::fs::remove_file(&go);
+    // The stream comes to an end when the test says so.
+    let stream = format!("/s=touch {}; while [ ! -e {} ]; do sleep 0.05; done; {data}", begun.display(), go.display());
+    let mut one = vec!["backup", "--stream", &stream, "--tape", first];
+    one.extend(more);
+    let one = start(d, &one, "one.log");
+    wait_for("the first process to write", || begun.exists());
+    let mut two = start(d, args, "two.log");
+    wait_for("the second process to wait for the drive", || {
+        let done = two.try_wait().unwrap();
+        let said = || std::fs::read_to_string(d.join("two.log")).unwrap();
+        assert!(done.is_none(), "{args:?} did not wait ({done:?}):\n{}", said());
+        someone_waits(d)
+    });
+    std::fs::write(&go, "").unwrap();
+    let one = finish(d, one, "one.log");
+    let done = two.wait().unwrap().success();
+    (one, std::fs::read_to_string(d.join("two.log")).unwrap(), done)
+}
+
+/// A process that waited for the only drive goes by what the library looks like then: the
+/// drive is empty again, and the other's cartridge (or the one both want) is back in its slot.
+#[test]
+fn waiting_for_a_drive_looks_at_the_library_again() {
+    let tmp = tempfile::tempdir().unwrap();
+    let d = tmp.path();
+    shared_library(d, 1);
+    let s = d.join("src").display().to_string();
+    let home = |bc: &str| match bc {
+        "DC8001L8" => "slot 1",
+        "DC8002L8" => "slot 2",
+        "NOLAB4" => "slot 4",
+        _ => "slot 6",
+    };
+    // With and without a barcode, another cartridge and the same one, any drive and a named one.
+    for (first, second) in [("DC8001L8", "DC8002L8"), ("NOLAB4", "NOLAB6"), ("NOLAB6", "DC8001L8"), ("DC8002L8", "DC8002L8"), ("NOLAB4", "NOLAB4")] {
+        for named in [false, true] {
+            let mut two = vec!["backup", s.as_str(), "--tape", second];
+            if named {
+                two.extend(["--drive", "lto8-1"]);
+            }
+            let (one, two, done) = one_waits_for_the_other(d, "echo data", first, &[], &two);
+            assert!(done && two.contains("(complete, full)") && two.contains(&format!("tape      {second} blocks")), "{two}");
+            assert!(one.contains(&format!("put back  {first} in lib1 {}", home(first))), "{one}");
+            assert!(two.contains(&format!("put back  {second} in lib1 {}", home(second))), "{two}");
+            for bc in ["DC8001L8", "DC8002L8", "NOLAB4", "NOLAB6"] {
+                assert_eq!(place(d, bc), home(bc), "after {first} and {second}:\n{one}\n{two}");
+            }
+        }
+    }
+    // The catalog and the library agree, and each cartridge holds what was written to it.
+    let reg = ok(d, &["tape", "register"]);
+    assert!(!reg.contains("without a readable barcode") && !reg.contains("no longer in") && !reg.contains("found"), "{reg}");
+    for bc in ["DC8001L8", "DC8002L8", "NOLAB4", "NOLAB6"] {
+        assert!(ok(d, &["verify", bc]).contains(&format!("{bc}: OK")));
+    }
+    // A cartridge left in the drive is put back by the process that needs the drive.
+    let (one, two, done) = one_waits_for_the_other(d, "echo data", "NOLAB4", &["--keep-loaded"], &["verify", "NOLAB6"]);
+    assert!(done && !one.contains("put back") && two.contains("unloading NOLAB4") && two.contains("NOLAB6: OK"), "{one}\n{two}");
+    assert_eq!((place(d, "NOLAB4"), place(d, "NOLAB6")), ("slot 4".to_string(), "slot 6".to_string()));
+}
+
+/// Commands about the very cartridge the other process has in the drive, which is back in its
+/// slot by the time they get the drive.
+#[test]
+fn waiting_for_a_cartridge_in_use() {
+    let tmp = tempfile::tempdir().unwrap();
+    let d = tmp.path();
+    shared_library(d, 1);
+    let s = d.join("src").display().to_string();
+    ok(d, &["backup", &s, "--tape", "NOLAB4"]);
+    // Loaded by the test this time, so the test puts it back.
+    let (_, m8, done) = one_waits_for_the_other(d, "echo data", "NOLAB4", &[], &["tape", "m8-test", "NOLAB4"]);
+    assert!(done && m8.contains("moving NOLAB4 from lib1 slot 4") && m8.contains("put back  NOLAB4 in lib1 slot 4"), "{m8}");
+    // Nothing in the drive to tell about or to unload.
+    let (_, info, done) = one_waits_for_the_other(d, "echo data", "NOLAB4", &[], &["tape", "info", "NOLAB4"]);
+    assert!(done && info.contains("barcode      NOLAB4") && !info.contains("cartridge memory"), "{info}");
+    let (_, un, done) = one_waits_for_the_other(d, "echo data", "NOLAB4", &[], &["tape", "unload"]);
+    assert!(!done && un.contains("drive lto8-1 holds no cartridge any more"), "{un}");
+    // What was written meanwhile is not what the user agreed to erase.
+    let (_, init, done) = one_waits_for_the_other(d, "echo data", "NOLAB4", &[], &["tape", "init", "NOLAB4", "--force", "--yes"]);
+    assert!(!done && init.contains("another process wrote to NOLAB4 while this one waited"), "{init}");
+    assert!(ok(d, &["verify", "NOLAB4"]).contains("5 sessions"));
+    // Nor what a backup may overwrite: it takes the next of its set, or none.
+    let over = ["backup", &s, "--tape", "NOLAB4,NOLAB6", "--overwrite", "--yes"];
+    let (_, two, done) = one_waits_for_the_other(d, "echo data", "NOLAB4", &[], &over);
+    assert!(done && two.contains("another process wrote to NOLAB4 meanwhile; continuing with NOLAB6") && two.contains("tape      NOLAB6 blocks"), "{two}");
+    let (_, two, done) = one_waits_for_the_other(d, "echo data", "NOLAB4", &[], &["backup", &s, "--tape", "NOLAB4", "--overwrite", "--yes"]);
+    assert!(!done && two.contains("another process wrote to NOLAB4 meanwhile, and the tape set has no further cartridge"), "{two}");
+    assert!(ok(d, &["verify", "NOLAB4"]).contains("7 sessions"));
+    // Filled meanwhile: the backup goes on with the next of its set.
+    let (one, two, done) =
+        one_waits_for_the_other(d, "head -c 80000000 /dev/urandom", "NOLAB4,DC8002L8", &["--buffer", "8MiB"], &["backup", &s, "--tape", "NOLAB4,NOLAB6"]);
+    assert!(one.contains("NOLAB4 is full; continuing on DC8002L8"), "{one}");
+    assert!(done && two.contains("another process filled NOLAB4 meanwhile; continuing with NOLAB6") && two.contains("tape      NOLAB6 blocks"), "{two}");
+    for (bc, at) in [("NOLAB4", "slot 4"), ("NOLAB6", "slot 6"), ("DC8002L8", "slot 2")] {
+        assert_eq!(place(d, bc), at, "{one}\n{two}");
+    }
+}
+
+/// A tape set with a cartridge that another process uses in another drive: the backup takes the
+/// others first, and waits for that one when it is the last.
+#[test]
+fn tape_set_goes_round_a_cartridge_in_use() {
+    use std::os::fd::AsRawFd;
+    let tmp = tempfile::tempdir().unwrap();
+    let d = tmp.path();
+    shared_library(d, 2);
+    let s = d.join("src").display().to_string();
+    std::fs::write(d.join("src/big.bin"), noise(1, 80 << 20)).unwrap();
+    ok(d, &["tape", "load", "DC8002L8", "--drive", "lto8-2"]);
+    // The test is the other process: it holds the second drive's lease.
+    let lease = std::fs::OpenOptions::new().read(true).write(true).open(d.join("world/locks/drive-SIM8D0002.lock")).unwrap();
+    assert_eq!(unsafe { libc::flock(lease.as_raw_fd(), libc::LOCK_EX) }, 0);
+    let out = ok(d, &["backup", &s, "--tape", "DC8001L8,DC8002L8,NOLAB4", "--buffer", "8MiB"]);
+    assert!(out.contains("DC8001L8 is full; continuing on NOLAB4") && out.contains("(complete, full)"), "{out}");
+    let two = start(d, &["backup", &s, "--tape", "NOLAB6,DC8002L8", "--buffer", "8MiB"], "two.log");
+    wait_for("the backup to wait for the last cartridge", || someone_waits(d));
+    drop(lease);
+    let two = finish(d, two, "two.log");
+    assert!(two.contains("NOLAB6 is full; continuing on DC8002L8") && two.contains("continuing in drive lto8-2") && two.contains("(complete, full)"), "{two}");
+    for (bc, at) in [("DC8001L8", "slot 1"), ("DC8002L8", "slot 2"), ("NOLAB4", "slot 4"), ("NOLAB6", "slot 6")] {
+        assert_eq!(place(d, bc), at, "{out}\n{two}");
+    }
+    for bc in ["DC8002L8", "NOLAB6"] {
+        assert!(ok(d, &["verify", bc]).contains(&format!("{bc}: OK")));
     }
 }

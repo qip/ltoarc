@@ -170,7 +170,12 @@ The same binary acts as `ltoarcd` and `mount.ltoarc` when called by those names.
   is group `tape` (`sudo usermod -aG tape $USER`), or root.
 - **Sources:** backing up every file, restoring owners and writing xattrs to sources need root
   or the matching capabilities.
-- **Locks:** drive and library locks go in `/run/lock/ltoarc` (`lock_dir` in the config).
+- **Locks:** drive and library locks go in `/run/lock/ltoarc` (`lock_dir` in the config), made
+  by the first user who runs ltoarc. On a host with several users, have root make it, so that
+  none of them can remove another's locks: put `d /run/lock/ltoarc 1777 root root -` into
+  `/etc/tmpfiles.d/ltoarc.conf`.
+- **Private files:** the catalog, logs, spool and web token are made for their owner alone. Files
+  and folders that exist already keep their permissions (`chmod -R go= ~/.local/share/ltoarc`).
 
 ### Files
 
@@ -365,9 +370,24 @@ catalog; backups know it with `--plan scan` (a stat-only pass) or `--plan list:F
 
 - Entries with the same size, mtime, ctime and inode as in the job's earlier sessions are
   neither read nor written again.
-- Paths that disappeared are recorded as deleted.
+- Paths that disappeared are recorded as deleted, but not those of a disk that is not mounted
+  ([below](#disks-that-are-not-mounted)).
 - Hash write-back updates the ctime ltoarc compares against, so tagging a file does not make it
   new.
+
+#### Disks that are not mounted
+
+A folder that is empty now, but was a mount point with something in it when the job last saved
+it, is taken for a disk that is not mounted. This applies to every level.
+
+- **What it held stays** as it was archived: nothing is recorded as deleted, and the empty
+  folder is not saved in its place.
+- **The backup ends [incomplete](#exit-codes)** and names the folder, so a job expires nothing.
+- **A disk that is gone for good:** remove the empty folder, or leave it out with `--exclude`;
+  the next incremental session then records its files as deleted.
+- **Not noticed:** a folder that has other files in it while the disk is away, and a mount point
+  that is itself gone, as those under `/media` are. Name such a disk as a source of its own:
+  the backup fails when it is not there.
 
 #### Moves and duplicates
 
@@ -389,10 +409,19 @@ Content is matched by digest:
 `--overwrite` starts each cartridge the session reaches afresh: it is relabelled, and the
 sessions it held are forgotten. Use it for rotation schemes.
 
-- **Before writing,** ltoarc lists what each of those cartridges holds, and how many of those
-  sessions no other copy has.
+- **Before writing,** ltoarc lists what each of those cartridges holds, and what would be lost:
+  sessions no other copy has, and files of other sessions that refer to data on them. The rest of
+  the set is listed too, for a session that needs more room than planned.
 - **Then it asks.** `--yes` skips the question; without a terminal, `--yes` is required.
+- **Only what you were shown goes.** A cartridge another process wrote to since is left alone,
+  and the session takes the next of the set.
 - **Expired cartridges** (all their sessions expired) are reused the same way, without asking.
+- **An incremental session does not build on what it may overwrite.** Files that only those
+  cartridges hold are saved again; when the job's full session is only there, the new session
+  is full.
+- **Files that lose their data** with a cartridge (overwritten, or forgotten) while the rest of
+  their session stays: restores and mounts show the version before, and the job's next
+  incremental session saves them again.
 
 #### Resuming
 
@@ -415,6 +444,8 @@ directories left empty. The source directories themselves stay.
 
 - **Only unchanged files go:** a file must still match the archived version (size, times,
   inode).
+- **Only files stored completely go:** not those that could not be read, whose hash did not
+  match, or whose data on an earlier cartridge has been overwritten since.
 - **Nothing is deleted after a partial session.** Resume it first.
 - **Not with `--map`:** the files read are then a snapshot's.
 - To delete only after verified copies exist, use `ltoarc prune` (append-only jobs).
@@ -437,7 +468,12 @@ A command's output becomes a file of the archive, for example a database dump or
     ltoarc backup --stream /.ltoarc/streams/pg/base='pg_basebackup -Ft -D - -X fetch' --tape DC8001..
     ltoarc cat /.ltoarc/streams/pg/base | tar x -C /restore/pg
 
-A command that fails leaves the file marked unreadable, and the failure is reported.
+- A command that fails leaves the file marked unreadable, and the backup ends
+  [incomplete](#exit-codes). The version before it stays the one that is listed and restored.
+- The catalog and the cartridge keep the name of the program, in the xattr `user.ltoarc.stream`,
+  not the rest of the command.
+- Other users of the host can see a command while it runs: give a password in a file only you can
+  read (`~/.pgpass`, `~/.my.cnf`), not in the command.
 
 #### Append-only sources
 
@@ -525,9 +561,15 @@ Optional, per session:
   - It reads in one drive and writes in another, in the same library or not.
   - Records are copied as they are (compressed, encrypted) and checked against their BLAKE3.
   - The source drive runs at the destination's pace, so neither drive stops.
+  - A session that lost a cartridge (overwritten, or forgotten) is copied from a copy that has all
+    of it; when none has, what is left is copied, with a warning.
 - **`copy --from-source`** writes the session again from the files on disk.
   - Every chunk is checked against the BLAKE3 recorded when the session was written.
   - Files changed since are left out of the new copy, and named.
+
+**Copying regularly:** both `copy` forms take what is new on `--from`. Expired sessions, and
+those with a whole copy on the `--to` cartridges, are skipped unless named with `--session`; with
+`--overwrite`, which rewrites those cartridges, nothing on them counts as a copy.
 
 All three accept `--dry-run`, `--overwrite` and `--yes` as backups do. Each destination
 cartridge ends with its own volume catalog. Check new copies with `ltoarc verify`.
@@ -543,44 +585,72 @@ cartridge ends with its own volume catalog. Check new copies with `ltoarc verify
 
 - **Views:** `--as-of "2026-10-30 18:00"` shows the archive as it was then; `--session ID` shows
   one session only.
+- **Versions without data** (the file could not be read, was cut short, or refers to a session
+  that is gone) are passed over: views show the newest version that has its data.
+  - `restore` and `cat` name such files, and which version they use instead.
+  - A file no version of which has data is an error of its own; the rest is restored.
+  - `--session ID` lists such a version (`ls -l` marks it). Restoring it is an error, and what is
+    at its destination stays.
 - **Order:** each cartridge is read in tape order, in a drive that can read its generation,
   through a read-ahead buffer (`--buffer`).
 - **Pacing:** the drive is slowed to the restore's pace rather than stopping.
 - **Checks:** every chunk's BLAKE3 and every file's content hashes.
+- **Data that cannot be read** (a bad block, a failed check, a cartridge that is not there):
+  - it is read from another copy when there is one, unless `--copy` names the one to use;
+  - otherwise only the files it belongs to fail, and the rest is restored;
+  - what there is of such a file is kept as `NAME.incomplete`, with zeros for what is missing;
+  - the errors name the file, the bytes and the blocks, and the command fails.
 - **Metadata:** owners, modes, times, xattrs and hard links are applied last.
-- **Existing files** are kept unless `--overwrite` is given.
+- **Nothing is written outside `--to`,** whoever wrote the cartridge: files whose path has a `..`
+  in it, or whose folder is a symbolic link that leads elsewhere, are left out and named.
+- **Existing files** are kept unless `--overwrite` is given. Each file is written as
+  `NAME.incomplete` and renamed once all its data is there, so the old one stays until then.
 - **`--dry-run`** shows what would be read from which cartridges.
 
 <br clear="right">
 
 #### Mounts
 
-    ltoarc mount /mnt/archive [--as-of TIME] [--session ID]       # offline: contents read as zeros
+    ltoarc mount /mnt/archive [--as-of TIME] [--session ID]       # offline: no contents
     ltoarc mount /mnt/archive --online [--cache 2GiB] [--timeout 30m]
     mount -t ltoarc ltoarc /mnt/archive -o online,as_of=2026-10-30
     fusermount3 -u /mnt/archive
 
 - **Both modes** show names, sizes, owners, modes, times and xattrs from the catalog, plus the
   virtual xattrs `user.ltoarc.<algo>`, `.copies`, `.location` and `.session`.
-- **Offline** needs no drive: `find`, `du` and `getfattr` work on the whole archive. `--eio`
-  makes reads fail instead of returning zeros.
+- **Offline** needs no drive: `find`, `du` and `getfattr` work on the whole archive. Reading a
+  file fails with EIO, so a copy made from it cannot pass for the real thing. `--zeros` makes
+  contents read as zeros instead, for programs that have to open every file.
 - **Online** reads file contents from tape:
   - reads are grouped by cartridge and position, and each cartridge is read in one pass;
   - a file being read is read on to its end, and the other files of a pack come along;
   - the drive is held back to match the reader instead of stopping;
-  - a read fails with EIO on a checksum mismatch, or after `--timeout`.
-- **`mount.ltoarc`** options: `offline`, `online`, `cache=SIZE`, `eio`, `as_of=TIME`,
+  - data that cannot be read or fails its check comes from another copy; a read fails with EIO
+    when there is none, or after `--timeout`;
+  - data no copy gave is tried again when it is read more than a minute later (`--retry`), so a
+    drive in trouble or a missing cartridge needs no new mount once it is back;
+  - with `session=ID`, opening a file of which that session has no data fails with EIO.
+- **`mount.ltoarc`** options: `offline`, `online`, `cache=SIZE`, `zeros`, `as_of=TIME`,
   `session=ID`, `catalog=PATH`.
 
 ### Verifying, recovery and maintenance
 
 - **`verify`** reads a cartridge back and checks every chunk, every file hash and the volume
   catalogs. It records the date; scrub jobs and `prune` use it.
+  - It goes on after a bad block, and names the files that block hits.
+  - After 64 bad blocks in a row, or 2048 in all, the cartridge is given up.
 - **`tape scan`** rebuilds catalog entries from a cartridge alone.
-- **`tape recover`** closes a session cut short (also done automatically on next use).
+  - Any copy of a session can be scanned, in any order: files known already get one more place
+    to be read from.
+  - A file that goes on to a cartridge not scanned yet is listed as `truncated` until it is.
+- **`tape recover`** closes a session cut short (also done automatically on next use). A second
+  copy cut short stays in the catalog for what it holds, but does not count as a whole copy:
+  copy the session again to have one.
 - **`expire`** retires a job's sessions in whole chains (a full session with those built on it).
   - It keeps the newest N chains (`--keep-fulls`) and/or those newer than an age (`--keep`).
-    The newest chain always stays.
+  - Only chains with a complete session count. A partial full session never pushes out the last
+    complete backup; the next incremental session completes its chain.
+  - The newest chain with a complete session always stays, and so does everything newer.
   - A cartridge whose sessions have all expired, and whose data no live session refers to,
     becomes reusable: the next backup that reaches it relabels it.
   - Without `--yes` it only lists what it would expire.
@@ -612,7 +682,7 @@ Jobs live in `~/.config/ltoarc/jobs.toml` (all keys in [jobs.toml](#jobstoml)):
     sources = ["/tank/data/.zfs/snapshot/ltoarc-{run}"]
     map = ["/tank/data/.zfs/snapshot/ltoarc-{run}=/tank/data"]
     pre = ["zfs snapshot tank/data@ltoarc-{run}"]
-    post = ["zfs destroy tank/data@ltoarc-{run}"]  # always runs; $LTOARC_STATUS = ok | failed
+    post = ["zfs destroy tank/data@ltoarc-{run}"]  # always runs; $LTOARC_STATUS = ok | planned | incomplete | failed
     tape = "DC8001L8..DC8099L8"
     tape2 = "DC6001L6..DC6099L6"                  # second copy at the same time
     level = "incremental"
@@ -656,7 +726,7 @@ Jobs live in `~/.config/ltoarc/jobs.toml` (all keys in [jobs.toml](#jobstoml)):
     schedule = "0 7 * * *"
     retire = true
 
-    [job.offsite]                                 # tape to tape (or from_source = true)
+    [job.offsite]                                 # what is new, tape to tape (or from_source = true)
     kind = "copy"
     schedule = "0 12 * * 0"
     from = "DC8001L8..DC8099L8"
@@ -668,19 +738,40 @@ Jobs live in `~/.config/ltoarc/jobs.toml` (all keys in [jobs.toml](#jobstoml)):
    and `{date}` are filled in, and are in the environment as `LTOARC_JOB`, `LTOARC_RUN`,
    `LTOARC_PREV_RUN` and `LTOARC_DATE`.
 2. **The step** runs as a child `ltoarc` process.
-3. **Retention** and pruning follow.
-4. **Post hooks** always run.
+3. **Retention** and pruning follow, after a successful backup only.
+4. **Post hooks** always run, with `LTOARC_STATUS` set to `ok`, `planned`, `incomplete` or
+   `failed`. Also after a stop, which only ends the step; stop the job again to end a hook that
+   hangs.
 5. **Last:** a catalog copy, the run's record (`job runs`) and notifications.
+
+**A trial run:** with `args = ["--dry-run", "--plan", "scan"]` a backup or copy job runs its
+hooks and says what it would write. It is recorded as `planned`: it expires, prunes and copies
+nothing, and `{prev_run}` stays the last successful run.
+
+**An incomplete run** finished, but something is missing: the tape set ran out of cartridges,
+files, directories or streams could not be read, a disk was not mounted, a hash did not match,
+or a copy left files out.
+
+- **Nothing is expired or pruned** after it; the log says so, and why.
+- **`{prev_run}`** stays the last successful run, so a chain of incremental streams
+  (`zfs send -i`) does not lose a link.
+- **Its record** and notification say what is missing. `job run` exits with 3
+  ([Exit codes](#exit-codes)).
+- **A file the job can never read** keeps it incomplete, and so without retention: leave it out
+  with `args = ["--exclude", "PATTERN"]`.
 
 **The scheduler (`ltoarcd`):**
 
 - starts each job on its schedule, one instance at a time, at most `parallel` jobs at once;
 - keeps one log per run, in `~/.local/state/ltoarc/logs/JOB/`;
 - on SIGTERM or `daemon stop`, lets running jobs finish;
+- goes on when the catalog is locked or fails: the end of a run is recorded once it can be;
+- records and notifies a job that could not start as failed, and tries it again when it is
+  next due;
 - answers `ltoarc daemon status | trigger NAME | log NAME | reload | stop`.
 
 **Notifications** go by webhook (a JSON POST), ntfy or a shell command. Events: `failed`,
-`request` (insert a cartridge), `wear`, and `done`. The default is all but `done`.
+`incomplete`, `request` (insert a cartridge), `wear`, and `done`. The default is all but `done`.
 
 ### Web interface
 
@@ -715,8 +806,8 @@ Jobs live in `~/.config/ltoarc/jobs.toml` (all keys in [jobs.toml](#jobstoml)):
   reading everything under it, so they never hold up a running backup or the rest of the page:
   - **Listing first:** the listing shows at once, and folders' dates fill in after.
   - **Kept apart:** these requests use a read-only catalog connection of their own, in a thread
-    at low CPU and I/O priority. Backups run as processes of their own and write through
-    SQLite's WAL, which readers never block.
+    at low CPU and I/O priority. Backups run as processes of their own and write to the
+    catalog only when a cartridge is finished, through SQLite's WAL, which readers never block.
   - **One at a time:** only one such request runs at once, so the other web workers (and Stop)
     stay free. The page waits for its turn.
   - **Time limit:** each stops after 20 s with a message to open a smaller folder. Cartridges
@@ -753,6 +844,10 @@ the outer edges, four cartridges to a row from front to back.
 
 - **Access token.** It lives in the daemon's state directory (`web.token`, readable only by the
   daemon's user). Scripts can send it as `Authorization: Bearer TOKEN`.
+- **Logins** last 30 days. Log out ends that browser's login on the daemon too. To end all of
+  them, delete `web.token` and restart `ltoarcd`, which then makes a new token.
+- **Limits.** Requests may be up to 1 MiB, clients get 20 s to send one, and 128 can be connected
+  at once.
 - **Requests that change something** are POSTs that need the `X-Ltoarc: 1` header.
 - **No TLS.** Bind to loopback, or put a TLS proxy in front.
 
@@ -763,13 +858,28 @@ the outer edges, four cartridges to a row from front to back.
   job.
 - **Waiting.** When no drive is free, a process waits and says who holds the drive. Restores
   and mount reads go first, then backups and copies, then verification.
+- **After waiting,** the library is looked at again, because other processes have moved
+  cartridges meanwhile. A drive found empty is used as it is, a cartridge another process left
+  in it is put back first, and one the catalog does not know is not touched.
+- **A cartridge in use.** A backup takes the other cartridges of its set first and waits for one
+  that another process uses when it is the last. A cartridge filled during the wait is passed
+  over for the next, and `tape init` stops when something was written to it.
 - **Which drive.** An empty drive in the cartridge's library that can write it (for reads,
   read it), the oldest generation first: an LTO-6 cartridge takes the LTO-6 drive and leaves
   the LTO-7 one free. A cartridge whose generation is not known yet (a 6-character barcode,
   never loaded) takes the newest drive.
 - **Drive bays** are matched by the drive serials the library reports, at every inventory, so
   drives moved or swapped between bays are found without `hw scan`.
-- **Changer moves** are serialized per library.
+- **Changer moves** are serialized per library. When one fails, the library is asked where the
+  cartridge is now, and the catalog records that.
+- **One catalog for all.** A session being written (or a cartridge being scanned) keeps its rows
+  in a file of its own beside the catalog (`catalog.db.stage-…`):
+  - They move into the catalog when a cartridge is finished, so other jobs, robot moves and the
+    web page can write to it meanwhile.
+  - Until then the session is not listed. After a crash, what reached the tape is read back from
+    the cartridge.
+  - With several drives, a file whose data is still on an unfinished cartridge is listed as
+    `truncated` until that cartridge is finished.
 - **Missing cartridges.** With `--wait-tapes 2h`, a cartridge that is in no library is asked for
   (and notified), and waited for until it appears in any library.
 - **More drives.** `backup --drives N` writes one session through N drives at once; `--tape2`
@@ -981,8 +1091,8 @@ and cartridges, and runs every command without hardware:
     ltoarc sim tapealert /tmp/w --drive SIM8D0001 --flag 20      # make a drive ask for cleaning
 
 `--spec FILE` builds a world with several libraries, fixed slots and drive speed gaps (see
-`WorldSpec` in `crates/device/src/sim.rs`). `cargo test` runs the unit tests and the simulator
-round trips.
+`WorldSpec` in `crates/device/src/sim.rs`). Several processes can use one world at a time, as
+with real hardware. `cargo test` runs the unit tests and the simulator round trips.
 
 ## Configuration files
 
@@ -1012,7 +1122,7 @@ round trips.
 | `parallel` | jobs running at once (default 2) |
 | `catalog_copy` | after every backup and copy job, a consistent copy of the catalog here |
 | `web` | serve the web interface on this address, e.g. `"127.0.0.1:8470"` |
-| `state` | logs and the web token (default `~/.local/state/ltoarc`) |
+| `state` | logs, the web token and logins (default `~/.local/state/ltoarc`) |
 | `socket` | control socket (default `$XDG_RUNTIME_DIR/ltoarc/ltoarcd.sock`, or `/run/ltoarc/ltoarcd.sock`) |
 
 **`[notify]`:**
@@ -1022,7 +1132,7 @@ round trips.
 | `webhook` | URL that gets a JSON POST: `event`, `job`, `title`, `message`, `host`, `time` |
 | `ntfy` | ntfy topic URL |
 | `command` | shell command; `LTOARC_EVENT`, `LTOARC_JOB`, `LTOARC_TITLE`, `LTOARC_MESSAGE` are set, and the message is on its standard input |
-| `on` | events to send: `done`, `failed`, `request`, `wear` (default: all but `done`) |
+| `on` | events to send: `done`, `incomplete`, `failed`, `request`, `wear` (default: all but `done`) |
 
 **`[job.NAME]`:**
 
@@ -1033,6 +1143,8 @@ round trips.
 | scrub | `tapes` (default: all holding sessions), `per_run` (default 1), `older_than` (default `90d`) |
 | check | `retire`, `clean` |
 | copy | `from`, `to`, `from_source`, `overwrite` |
+
+`keep_fulls`, `keep` and `prune_copies` apply after successful runs, not after incomplete ones.
 
 ## Status and limitations
 
@@ -1065,7 +1177,7 @@ without any additional terms or conditions.
 `s`, `m`, `h`, `d` (`30m`, `90d`), and times take `"2026-10-30"`, `"2026-10-30 18:00"` or unix
 seconds.
 
-- [Global options](#global-options)
+- [Global options](#global-options), [Exit codes](#exit-codes)
 - Hardware and cartridges: [`hw`](#ltoarc-hw), [`tape`](#ltoarc-tape), [`stats`](#ltoarc-stats)
 - Archiving: [`backup`](#ltoarc-backup), [`copy`](#ltoarc-copy), [`sessions`](#ltoarc-sessions),
   [`expire`](#ltoarc-expire), [`prune`](#ltoarc-prune), [`key`](#ltoarc-key)
@@ -1088,6 +1200,27 @@ Accepted before or after the command.
 | `--wait-tapes DURATION` | when a cartridge needed is in no library, ask for it and wait this long instead of stopping |
 | `--sim DIR` | also use a simulated world (repeatable; adds to `sim` in the config) |
 | `--sim-only` | only use simulated worlds; do not probe real SCSI devices |
+
+### Exit codes
+
+| Code | Meaning |
+|---|---|
+| 0 | done |
+| 1 | failed |
+| 2 | wrong usage |
+| 3 | incomplete: finished, but something is missing; the last line says what |
+
+A command is incomplete when:
+
+- **`backup`:** the session is partial (out of cartridges), files, directories or streams could
+  not be read, a disk was not mounted, or a hash did not match.
+- **`copy`:** files, or sessions named with `--session`, were left out, or records failed their
+  check.
+- **`tape scan`:** some of what is on the cartridge could not be read or placed.
+- **`job run`:** its backup or copy was.
+
+Other warnings do not count, such as a file that changed or was deleted during the backup, and a
+plan (`--dry-run`) is never incomplete.
 
 ### `ltoarc hw`
 
@@ -1281,7 +1414,7 @@ Makes another copy of sessions already on tape, or from the source disks.
 | `--from SET` | cartridges holding the sessions to copy |
 | `--from-source` | read the files from disk instead, checked against the session's BLAKE3 |
 | `--to SET` | cartridges for the new copy (any generation, any library) |
-| `--session ID` | only these sessions (repeatable; id or UUID prefix); default: every session on `--from` |
+| `--session ID` | only these sessions (repeatable; id or UUID prefix); default: every session on `--from` that has not expired and has no whole copy on `--to` yet |
 | `--source-drive NAME` | drive to read the source cartridges in |
 | `--pool NAME` | pool recorded on destination cartridges labelled on the way |
 | `--buffer SIZE` | destination buffer |
@@ -1302,7 +1435,7 @@ Expires a job's old sessions in whole chains. Lists them unless `--yes`.
 
 | Option | Meaning |
 |---|---|
-| `--keep-fulls N` | keep the newest N chains |
+| `--keep-fulls N` | keep the newest N chains that have a complete session, and all newer ones |
 | `--keep DURATION` | keep chains with a session newer than this, e.g. `90d` |
 | `--yes` | expire them |
 
@@ -1312,6 +1445,10 @@ Expires a job's old sessions in whole chains. Lists them unless `--yes`.
 
 Deletes source files of an append-only job that are archived unchanged with N copies (default
 2), each verified since it was written. Lists them unless `--yes`.
+
+- A file with another size or modification time than the archived one is kept.
+- One that differs only in its change time or inode (after a `chmod`, or on the next mount of a
+  camera card) is read first, and goes only if its contents are those archived.
 
 ### `ltoarc key`
 
@@ -1365,16 +1502,17 @@ Mounts the archive read-only (FUSE). Runs until unmounted with `fusermount3 -u D
 
 | Option | Meaning |
 |---|---|
-| `--offline` | serve from the catalog only; contents read as zeros (the default) |
+| `--offline` | serve from the catalog only; reading a file fails (the default) |
 | `--online` | read contents from tape on demand |
 | `--cache SIZE` | online: memory for cached file data (default 2GiB) |
 | `--timeout DURATION` | online: a read not served in this long fails with EIO (default 30m) |
-| `--eio` | offline: reads fail with EIO instead of returning zeros |
+| `--retry DURATION` | online: data no copy gave is tried again when it is read this long after (default 1m); until then such reads fail at once |
+| `--zeros` | offline: file contents read as zeros instead of failing with EIO |
 | `--as-of TIME`, `--session ID` | mount that view |
 
 `mount -t ltoarc CATALOG DIR -o OPTIONS` runs `mount.ltoarc`, which starts `ltoarc mount`
 detached. CATALOG is a path, or `ltoarc` for the default; the options are `offline`, `online`,
-`cache=SIZE`, `eio`, `as_of=TIME`, `session=ID` and `catalog=PATH`.
+`cache=SIZE`, `zeros`, `as_of=TIME`, `session=ID` and `catalog=PATH`.
 
 ### `ltoarc verify`
 
@@ -1432,7 +1570,7 @@ Jobs from the jobs file.
 |---|---|
 | `job list` | jobs with their schedules, last and next runs |
 | `job run NAME` | run a job now, in this process (hooks, step, retention, notifications) |
-| `job runs NAME [--last N]` | the job's recent runs (default 10) |
+| `job runs NAME [--last N]` | the job's recent runs (default 10): `ok`, `planned`, `incomplete` or `failed`, and why |
 
 ### `ltoarc daemon` and `ltoarcd`
 

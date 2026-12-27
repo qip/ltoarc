@@ -17,7 +17,7 @@ pub struct NotifyCfg {
     /// Shell command; LTOARC_EVENT, LTOARC_JOB, LTOARC_TITLE and LTOARC_MESSAGE are set and
     /// the message is also on its standard input.
     pub command: Option<String>,
-    /// Events to send: done, failed, request, wear (default: all but done).
+    /// Events to send: done, incomplete, failed, request, wear (default: all but done).
     pub on: Option<Vec<String>>,
 }
 
@@ -62,7 +62,7 @@ pub fn send(cfg: &NotifyCfg, event: &str, job: &str, title: &str, message: &str)
     }
     if let Some(url) = &cfg.ntfy {
         let prio = match event {
-            "failed" | "request" => "high",
+            "failed" | "incomplete" | "request" => "high",
             "wear" => "default",
             _ => "low",
         };

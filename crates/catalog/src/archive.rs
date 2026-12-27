@@ -5,6 +5,7 @@ use std::path::Path;
 
 use rusqlite::{params, OptionalExtension, Row};
 
+use crate::stage::LOCAL;
 use crate::{Catalog, Error, Result};
 
 pub const ROOT_PATH: i64 = 1;
@@ -69,7 +70,7 @@ pub struct JobRun {
     pub run: String,
     pub started: i64,
     pub ended: Option<i64>,
-    /// running | ok | failed
+    /// running | ok | planned (`--dry-run`) | incomplete | failed
     pub status: String,
     pub summary: Option<String>,
     pub log: Option<String>,
@@ -115,7 +116,8 @@ pub struct ObjectRow {
     pub xattrs: Option<Vec<u8>>,
     /// CBOR list of (offset, length) data extents for sparse files.
     pub extents: Option<Vec<u8>>,
-    /// ok | changed | unreadable | truncated
+    /// ok | changed, or its data is not held (see [`ObjectRow::not_held`]):
+    /// unreadable | truncated | lost | unresolved
     pub status: String,
     /// The data is that of this earlier object (a moved or duplicate file): its chunks hold
     /// it. Always the object that has the chunks, never another reference.
@@ -127,12 +129,24 @@ impl ObjectRow {
     pub fn data_object(&self) -> i64 {
         self.data_from.unwrap_or(self.id)
     }
+
+    /// Why this version's data is not held (or not all of it), to follow "this version";
+    /// None when it is. The statuses are those of `HELD`.
+    pub fn not_held(&self) -> Option<&'static str> {
+        Some(match self.status.as_str() {
+            "truncated" => "was cut short (its session ran out of cartridges, was interrupted, or is still being written)",
+            "unreadable" => "could not be read when it was backed up",
+            "lost" => "has lost its data: the cartridge or session that held it was overwritten or removed from the catalog",
+            "unresolved" => "takes its data from a session this catalog does not have",
+            _ => return None,
+        })
+    }
 }
 
-const OBJECT_COLS: &str = "o.id, o.session_id, o.path_id, o.seq, o.kind, o.mode, o.uid, o.gid, o.user, o.grp, o.size, \
+pub(crate) const OBJECT_COLS: &str = "o.id, o.session_id, o.path_id, o.seq, o.kind, o.mode, o.uid, o.gid, o.user, o.grp, o.size, \
      o.mtime_ns, o.atime_ns, o.ctime_ns, o.dev, o.ino, o.nlink, o.rdev, o.target, o.xattrs, o.extents, o.status, o.data_from";
 
-fn object_row(r: &Row) -> rusqlite::Result<ObjectRow> {
+pub(crate) fn object_row(r: &Row) -> rusqlite::Result<ObjectRow> {
     Ok(ObjectRow {
         id: r.get(0)?,
         session_id: r.get(1)?,
@@ -204,6 +218,22 @@ pub struct ChunkPlacement {
     pub barcode: String,
 }
 
+pub(crate) const CHUNK_COLS: &str = "c.id, c.object_id, c.seq, c.offset, c.raw_len, c.stored_len, c.codec, c.blake3, c.pack_offset";
+
+pub(crate) fn chunk_row(r: &Row) -> rusqlite::Result<ChunkRow> {
+    Ok(ChunkRow {
+        id: r.get(0)?,
+        object_id: r.get(1)?,
+        seq: r.get(2)?,
+        offset: r.get(3)?,
+        raw_len: r.get(4)?,
+        stored_len: r.get(5)?,
+        codec: r.get(6)?,
+        blake3: r.get(7)?,
+        pack_offset: r.get(8)?,
+    })
+}
+
 /// Which sessions are visible: complete or partial ones, optionally started no later than
 /// `as_of`, optionally a single session.
 #[derive(Debug, Clone, Copy, Default)]
@@ -221,26 +251,49 @@ pub struct FolderSummary {
     pub tapes: Vec<(i64, String, i64, i64)>,
 }
 
-/// Objects a view shows. A file cut short (`truncated`: its session ran out of tape or was
-/// interrupted) shows only when its session is asked for; otherwise the newest complete
-/// version stands.
-const VISIBLE: &str = "s.status IN ('complete', 'partial') AND s.expired_at IS NULL AND (?9 IS NULL OR s.started <= ?9) AND (?10 IS NULL OR s.id = ?10)
-     AND (o.status != 'truncated' OR ?10 IS NOT NULL)";
+/// Versions whose data is held. The others were cut short (`truncated`: the session ran out of
+/// tape, was interrupted, or is still being written), never read (`unreadable`), or stored by reference to data the
+/// catalog no longer has (`lost`) or never had (`unresolved`). See [`ObjectRow::not_held`].
+macro_rules! held {
+    () => {
+        "o.status NOT IN ('truncated', 'unreadable', 'lost', 'unresolved')"
+    };
+}
+const HELD: &str = held!();
+
+/// Objects a view shows. A version whose data is not held shows only when its session is asked
+/// for; otherwise the newest version that has its data stands ([`Catalog::passed_over`] tells
+/// which were left out).
+const VISIBLE: &str = concat!(
+    "s.status IN ('complete', 'partial') AND s.expired_at IS NULL AND (?9 IS NULL OR s.started <= ?9) AND (?10 IS NULL OR s.id = ?10)
+     AND (",
+    held!(),
+    " OR ?10 IS NOT NULL)"
+);
+
+/// Row ids for an SQL `IN (...)`.
+fn id_list(ids: &[i64]) -> String {
+    ids.iter().map(|i| i.to_string()).collect::<Vec<_>>().join(",")
+}
 
 impl Catalog {
+    /// Start a transaction. Other processes cannot write to the catalog until it ends, so it
+    /// must not wait for a drive or anything else that takes time (see [`Catalog::stage`]).
     pub fn begin(&self) -> Result<()> {
-        self.conn.execute_batch("BEGIN")?;
+        self.conn.execute_batch("BEGIN IMMEDIATE")?;
         Ok(())
     }
 
     pub fn commit(&self) -> Result<()> {
         self.conn.execute_batch("COMMIT")?;
+        self.end_merge(true);
         Ok(())
     }
 
     pub fn rollback(&self) -> Result<()> {
-        self.conn.execute_batch("ROLLBACK")?;
-        Ok(())
+        let r = if self.in_transaction() { self.conn.execute_batch("ROLLBACK") } else { Ok(()) };
+        self.end_merge(false);
+        Ok(r?)
     }
 
     pub fn in_transaction(&self) -> bool {
@@ -250,6 +303,10 @@ impl Catalog {
     // --- sessions --------------------------------------------------------------------
 
     pub fn create_session(&self, s: &SessionRow) -> Result<i64> {
+        self.staged(|st| Ok(st.create_session(s))).unwrap_or_else(|| self.insert_session(s))
+    }
+
+    pub(crate) fn insert_session(&self, s: &SessionRow) -> Result<i64> {
         self.conn.execute(
             "INSERT INTO sessions (uuid, job, level, parent_id, started, ended, status, host, sources, files, bytes,
                                    stored_bytes, stats, encryption)
@@ -302,45 +359,148 @@ impl Catalog {
 
     /// The cartridge was erased: drop what the catalog places on it. Sessions left with no
     /// cartridge at all are deleted; others keep their parts on other cartridges and copies.
+    /// Files that had data on it which is nowhere else are `lost` from then on, with those
+    /// stored by reference to them, so that views pass over them and the next session saves
+    /// them again.
     /// Returns the number of sessions deleted.
     pub fn forget_volume(&self, volume_id: i64) -> Result<usize> {
-        let ids: Vec<i64> = self
-            .conn
-            .prepare("SELECT DISTINCT session_id FROM session_volumes WHERE volume_id = ?1")?
-            .query_map([volume_id], |r| r.get(0))?
-            .collect::<rusqlite::Result<_>>()?;
-        self.conn.execute("DELETE FROM placements WHERE volume_id = ?1", [volume_id])?;
-        self.conn.execute("DELETE FROM session_volumes WHERE volume_id = ?1", [volume_id])?;
-        let mut deleted = 0;
-        for id in ids {
-            let left: i64 = self.conn.query_row("SELECT COUNT(*) FROM session_volumes WHERE session_id = ?1", [id], |r| r.get(0))?;
-            if left == 0 {
-                self.delete_session(id)?;
-                deleted += 1;
+        self.conn.execute_batch("SAVEPOINT forget")?;
+        let r = (|| -> Result<usize> {
+            let only_here: Vec<i64> = self
+                .conn
+                .prepare(
+                    "SELECT DISTINCT session_id FROM session_volumes sv WHERE volume_id = ?1
+                       AND NOT EXISTS (SELECT 1 FROM session_volumes o WHERE o.session_id = sv.session_id AND o.volume_id != ?1)",
+                )?
+                .query_map([volume_id], |r| r.get(0))?
+                .collect::<rusqlite::Result<_>>()?;
+            for id in &only_here {
+                self.delete_session(*id)?;
             }
+            const GONE: &str = "SELECT c.object_id FROM placements p JOIN chunks c ON c.id = p.chunk_id
+                                WHERE p.volume_id = ?1 AND NOT EXISTS (SELECT 1 FROM placements o WHERE o.chunk_id = p.chunk_id AND o.volume_id != ?1)";
+            for of in ["data_from", "id"] {
+                self.conn.execute(&format!("UPDATE objects SET status = 'lost' WHERE status IN ('ok', 'changed') AND {of} IN ({GONE})"), [volume_id])?;
+            }
+            self.conn.execute("DELETE FROM placements WHERE volume_id = ?1", [volume_id])?;
+            self.conn.execute("DELETE FROM session_volumes WHERE volume_id = ?1", [volume_id])?;
+            Ok(only_here.len())
+        })();
+        self.conn.execute_batch(if r.is_ok() { "RELEASE forget" } else { "ROLLBACK TO forget; RELEASE forget" })?;
+        r
+    }
+
+    /// Files stored by reference to files of session `id` that were `lost` with them: those
+    /// whose data is back (its cartridge was scanned) are as they were.
+    pub fn revive_references(&self, id: i64) -> Result<usize> {
+        Ok(self.conn.execute(
+            "UPDATE objects SET status = 'ok' WHERE status = 'lost'
+               AND data_from IN (SELECT id FROM objects WHERE session_id = ?1 AND status IN ('ok', 'changed'))",
+            [id],
+        )?)
+    }
+
+    /// Files of a session with data that no cartridge holds once those of `gone` (volume ids)
+    /// are rewritten, or that refer to such data. With an empty `gone`: those that lost it
+    /// earlier. (They are marked `lost` when that happens, but catalogs written by older
+    /// versions still have them as `ok`.) Only a session that lacks a part in every copy is
+    /// looked at then, which the numbers of its parts tell, so a missing last one goes
+    /// unnoticed.
+    pub fn unheld_files(&self, session_id: i64, gone: &[i64]) -> Result<Vec<i64>> {
+        let mut parts: HashMap<i64, Vec<i64>> = HashMap::new();
+        for sv in self.session_volumes(session_id)? {
+            parts.entry(sv.copy).or_default().push(sv.seq);
         }
-        Ok(deleted)
+        let whole = |mut seqs: Vec<i64>| {
+            seqs.sort();
+            seqs.iter().enumerate().all(|(i, s)| *s == i as i64 + 1)
+        };
+        if gone.is_empty() && parts.into_values().any(whole) {
+            return Ok(Vec::new());
+        }
+        let mut st = self.conn.prepare(&format!(
+            "SELECT DISTINCT o.id FROM objects o CROSS JOIN chunks c ON c.object_id = COALESCE(o.data_from, o.id)
+             WHERE o.session_id = ?1 AND o.kind = 'file'
+               AND NOT EXISTS (SELECT 1 FROM placements p WHERE p.chunk_id = c.id AND p.volume_id NOT IN ({}))",
+            id_list(gone)
+        ))?;
+        Ok(st.query_map([session_id], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Files of other sessions than those with a part on `gone` (volume ids) whose data, which
+    /// they only refer to, no cartridge holds once those are rewritten: how many, by session.
+    pub fn referring_files(&self, gone: &[i64]) -> Result<Vec<(i64, i64)>> {
+        let gone = id_list(gone);
+        let mut st = self.conn.prepare(&format!(
+            "SELECT o.session_id, COUNT(*) FROM objects o
+             WHERE o.status IN ('ok', 'changed')
+               AND o.data_from IN (SELECT c.object_id FROM placements p JOIN chunks c ON c.id = p.chunk_id
+                 WHERE p.volume_id IN ({gone})
+                   AND NOT EXISTS (SELECT 1 FROM placements k WHERE k.chunk_id = p.chunk_id AND k.volume_id NOT IN ({gone})))
+               AND o.session_id NOT IN (SELECT session_id FROM session_volumes WHERE volume_id IN ({gone}))
+             GROUP BY o.session_id ORDER BY o.session_id"
+        ))?;
+        Ok(st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Whether copy `copy` of a session has all the cartridges it was written to: their parts
+    /// are numbered from 1. (That the last one is missing cannot be told from the numbers.)
+    pub fn all_parts(&self, session_id: i64, copy: i64) -> Result<bool> {
+        let mut seqs: Vec<i64> = self.session_volumes(session_id)?.iter().filter(|sv| sv.copy == copy).map(|sv| sv.seq).collect();
+        seqs.sort();
+        Ok(!seqs.is_empty() && seqs.iter().enumerate().all(|(i, s)| *s == i as i64 + 1))
+    }
+
+    /// Whether some data written with a session is on no cartridge any more: the one that held
+    /// it was overwritten or forgotten.
+    pub fn lost_data(&self, session_id: i64) -> Result<bool> {
+        Ok(self.conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM objects o CROSS JOIN chunks c ON c.object_id = o.id WHERE o.session_id = ?1
+               AND NOT EXISTS (SELECT 1 FROM placements p WHERE p.chunk_id = c.id))",
+            [session_id],
+            |r| r.get(0),
+        )?)
     }
 
     pub fn update_session(&self, s: &SessionRow) -> Result<()> {
         self.conn.execute(
             "UPDATE sessions SET ended = ?2, status = ?3, files = ?4, bytes = ?5, stored_bytes = ?6, stats = ?7
              WHERE id = ?1",
-            params![s.id, s.ended, s.status, s.files, s.bytes, s.stored_bytes, s.stats],
+            params![self.real_session(s.id), s.ended, s.status, s.files, s.bytes, s.stored_bytes, s.stats],
         )?;
         Ok(())
     }
 
+    /// The session `key` stands for: its UUID or the start of one, or its number. An error when
+    /// several start with it. (A number as long as the start of a UUID that listings show is
+    /// taken for one, if there is such a session.)
     pub fn session(&self, key: &str) -> Result<Option<SessionRow>> {
-        let by_id: Option<i64> = key.parse().ok();
-        Ok(self
-            .conn
-            .query_row(
-                &format!("SELECT {SESSION_COLS} FROM sessions WHERE uuid = ?1 OR uuid LIKE ?1 || '%' OR id = ?2"),
-                params![key, by_id],
-                session_row,
-            )
-            .optional()?)
+        const SHORT: usize = 8;
+        let key = key.trim().to_ascii_lowercase();
+        if key.is_empty() {
+            return Ok(None);
+        }
+        let mut st = self.conn.prepare(&format!("SELECT {SESSION_COLS} FROM sessions WHERE substr(uuid, 1, length(?1)) = ?1 ORDER BY started, id"))?;
+        let mut named: Vec<SessionRow> = st.query_map([&key], session_row)?.collect::<rusqlite::Result<_>>()?;
+        if let Some(i) = named.iter().position(|s| s.uuid == key) {
+            return Ok(Some(named.swap_remove(i)));
+        }
+        if named.is_empty() || key.len() < SHORT {
+            if let Some(s) = key.parse().ok().map(|id| self.session_by_id(id)).transpose()?.flatten() {
+                return Ok(Some(s));
+            }
+        }
+        if named.len() > 1 {
+            let some: Vec<&str> = named.iter().take(5).map(|s| s.uuid.as_str()).collect();
+            let more = if named.len() > some.len() { ", ..." } else { "" };
+            return Err(Error::Invalid(format!("{} sessions start with {key}: {}{more}", named.len(), some.join(", "))));
+        }
+        Ok(named.pop())
+    }
+
+    /// The session with this number, as other rows refer to it.
+    pub fn session_by_id(&self, id: i64) -> Result<Option<SessionRow>> {
+        Ok(self.conn.query_row(&format!("SELECT {SESSION_COLS} FROM sessions WHERE id = ?1"), [id], session_row).optional()?)
     }
 
     /// Encryption of the sessions on a volume: None if it holds none yet, else the wrapped
@@ -365,7 +525,7 @@ impl Catalog {
                (session_id, copy, seq, volume_id, partition, start_object, end_object, catalog_object, verified_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
             params![
-                v.session_id,
+                self.real_session(v.session_id),
                 v.copy,
                 v.seq,
                 v.volume_id,
@@ -414,6 +574,17 @@ impl Catalog {
 
     /// Child `name` of `parent`, created if missing.
     pub fn path_child(&self, parent: i64, name: &[u8]) -> Result<i64> {
+        let parent = self.staged(|st| Ok(st.real_path(parent))).transpose()?.unwrap_or(parent);
+        if parent < LOCAL {
+            if let Some(id) = self.find_child(parent, name)? {
+                return Ok(id);
+            }
+        }
+        self.staged(|st| st.path_child(parent, name)).unwrap_or_else(|| self.catalog_child(parent, name))
+    }
+
+    /// Child `name` of `parent` in the catalog itself, created if missing.
+    pub(crate) fn catalog_child(&self, parent: i64, name: &[u8]) -> Result<i64> {
         let mut st = self.conn.prepare_cached("SELECT id FROM paths WHERE parent = ?1 AND name = ?2")?;
         if let Some(id) = st.query_row(params![parent, name], |r| r.get(0)).optional()? {
             return Ok(id);
@@ -498,6 +669,9 @@ impl Catalog {
     // --- objects, hashes, chunks -----------------------------------------------------
 
     pub fn insert_object(&self, o: &ObjectRow) -> Result<i64> {
+        if let Some(id) = self.staged(|st| st.insert_object(o)) {
+            return id;
+        }
         self.conn
             .prepare_cached(
                 "INSERT INTO objects (session_id, path_id, seq, kind, mode, uid, gid, user, grp, size, mtime_ns,
@@ -532,6 +706,10 @@ impl Catalog {
     }
 
     pub fn set_object_status(&self, id: i64, status: &str, size: i64) -> Result<()> {
+        let id = self.real_object(id);
+        if let Some(r) = self.staged(|st| st.set_object_status(id, status, size)) {
+            return r;
+        }
         self.conn
             .prepare_cached("UPDATE objects SET status = ?2, size = ?3 WHERE id = ?1")?
             .execute(params![id, status, size])?;
@@ -539,28 +717,46 @@ impl Catalog {
     }
 
     pub fn set_object_xattrs(&self, id: i64, xattrs: Option<&[u8]>) -> Result<()> {
+        let id = self.real_object(id);
+        if let Some(r) = self.staged(|st| st.set_object_xattrs(id, xattrs)) {
+            return r;
+        }
         self.conn.prepare_cached("UPDATE objects SET xattrs = ?2 WHERE id = ?1")?.execute(params![id, xattrs])?;
         Ok(())
     }
 
     pub fn set_object_ctime(&self, id: i64, ctime_ns: i64) -> Result<()> {
-        self.conn.prepare_cached("UPDATE objects SET ctime_ns = ?2 WHERE id = ?1")?.execute(params![id, ctime_ns])?;
+        self.conn.prepare_cached("UPDATE objects SET ctime_ns = ?2 WHERE id = ?1")?.execute(params![self.real_object(id), ctime_ns])?;
         Ok(())
     }
 
     pub fn object(&self, id: i64) -> Result<Option<ObjectRow>> {
-        Ok(self
+        let id = self.real_object(id);
+        if id >= LOCAL {
+            return self.staged(|st| st.object(id)).unwrap_or(Ok(None));
+        }
+        let o = self
             .conn
             .query_row(&format!("SELECT {OBJECT_COLS} FROM objects o WHERE o.id = ?1"), [id], object_row)
-            .optional()?)
+            .optional()?;
+        self.with_staged_changes(o)
     }
 
     pub fn object_by_seq(&self, session_id: i64, seq: i64) -> Result<Option<ObjectRow>> {
-        Ok(self
+        if let Some(o) = self.staged(|st| st.object_by_seq(session_id, seq)).transpose()?.flatten() {
+            return Ok(Some(o));
+        }
+        let o = self
             .conn
             .prepare_cached(&format!("SELECT {OBJECT_COLS} FROM objects o WHERE o.session_id = ?1 AND o.seq = ?2"))?
-            .query_row(params![session_id, seq], object_row)
-            .optional()?)
+            .query_row(params![self.real_session(session_id), seq], object_row)
+            .optional()?;
+        self.with_staged_changes(o)
+    }
+
+    fn with_staged_changes(&self, o: Option<ObjectRow>) -> Result<Option<ObjectRow>> {
+        let Some(o) = o else { return Ok(None) };
+        self.staged(|st| st.overlay(o.clone())).unwrap_or(Ok(o)).map(Some)
     }
 
     pub fn session_objects(&self, session_id: i64) -> Result<Vec<ObjectRow>> {
@@ -569,13 +765,13 @@ impl Catalog {
         Ok(st.query_map([session_id], object_row)?.collect::<rusqlite::Result<_>>()?)
     }
 
-    /// Entries of a session (deletions aside) of which no later complete, unexpired session
-    /// holds an intact version: what only this session has. 0 for a partial session that a
-    /// later run covered entirely.
+    /// Entries of a session (deletions aside, and files it has no data of) of which no later
+    /// complete, unexpired session holds an intact version: what only this session has. 0 for a
+    /// partial session that a later run covered entirely.
     pub fn uncovered_entries(&self, session_id: i64) -> Result<i64> {
         Ok(self.conn.query_row(
             "SELECT COUNT(*) FROM objects o JOIN sessions s ON s.id = o.session_id
-             WHERE o.session_id = ?1 AND o.kind != 'whiteout' AND NOT EXISTS (
+             WHERE o.session_id = ?1 AND o.kind != 'whiteout' AND o.status NOT IN ('unreadable', 'lost', 'unresolved') AND NOT EXISTS (
                SELECT 1 FROM objects o2 JOIN sessions s2 ON s2.id = o2.session_id
                WHERE o2.path_id = o.path_id AND o2.kind != 'whiteout' AND o2.status = 'ok'
                  AND s2.status = 'complete' AND s2.expired_at IS NULL
@@ -594,22 +790,30 @@ impl Catalog {
     }
 
     pub fn insert_hash(&self, object_id: i64, h: &HashRow) -> Result<()> {
-        self.conn
-            .prepare_cached("INSERT OR IGNORE INTO hash_types (profile, kind, algo) VALUES (?1, ?2, ?3)")?
-            .execute(params![h.profile, h.kind, h.algo])?;
         // One hash per profile and object, as before the types had a table of their own.
+        let of_profile = || -> Result<Vec<(i64, bool)>> {
+            let mut st = self.conn.prepare_cached("SELECT id, kind = ?2 AND algo = ?3 FROM hash_types WHERE profile = ?1")?;
+            Ok(st.query_map(params![h.profile, h.kind, h.algo], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?)
+        };
+        let mut types = of_profile()?;
+        if !types.iter().any(|t| t.1) {
+            self.conn
+                .prepare_cached("INSERT OR IGNORE INTO hash_types (profile, kind, algo) VALUES (?1, ?2, ?3)")?
+                .execute(params![h.profile, h.kind, h.algo])?;
+            types = of_profile()?;
+        }
+        let own = types.iter().find(|t| t.1).ok_or_else(|| Error::Invalid(format!("hash type {} was not recorded", h.profile)))?.0;
+        let rivals: Vec<i64> = types.iter().filter(|t| !t.1).map(|t| t.0).collect();
+        let (object_id, digest) = (self.real_object(object_id), digest_value(&h.digest));
+        if let Some(r) = self.staged(|st| st.insert_hash(object_id, own, &rivals, &digest)) {
+            return r;
+        }
+        for t in rivals {
+            self.conn.prepare_cached("DELETE FROM object_hashes WHERE object_id = ?1 AND type = ?2")?.execute([object_id, t])?;
+        }
         self.conn
-            .prepare_cached(
-                "DELETE FROM object_hashes WHERE object_id = ?1
-                   AND type IN (SELECT id FROM hash_types WHERE profile = ?2 AND NOT (kind = ?3 AND algo = ?4))",
-            )?
-            .execute(params![object_id, h.profile, h.kind, h.algo])?;
-        self.conn
-            .prepare_cached(
-                "INSERT OR REPLACE INTO object_hashes (object_id, type, digest)
-                 SELECT ?1, id, ?5 FROM hash_types WHERE profile = ?2 AND kind = ?3 AND algo = ?4",
-            )?
-            .execute(params![object_id, h.profile, h.kind, h.algo, digest_value(&h.digest)])?;
+            .prepare_cached("INSERT OR REPLACE INTO object_hashes (object_id, type, digest) VALUES (?1, ?2, ?3)")?
+            .execute(params![object_id, own, digest])?;
         Ok(())
     }
 
@@ -624,22 +828,30 @@ impl Catalog {
     }
 
     pub fn insert_chunk(&self, c: &ChunkRow) -> Result<i64> {
+        let object_id = self.real_object(c.object_id);
+        if let Some(id) = self.staged(|st| st.insert_chunk(c, object_id)) {
+            return id;
+        }
         self.conn
             .prepare_cached(
                 "INSERT INTO chunks (object_id, seq, offset, raw_len, stored_len, codec, blake3, pack_offset)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
             )?
-            .execute(params![c.object_id, c.seq, c.offset, c.raw_len, c.stored_len, c.codec, c.blake3, c.pack_offset])?;
+            .execute(params![object_id, c.seq, c.offset, c.raw_len, c.stored_len, c.codec, c.blake3, c.pack_offset])?;
         Ok(self.conn.last_insert_rowid())
     }
 
     pub fn insert_placement(&self, p: &Placement) -> Result<()> {
+        let chunk_id = self.real_chunk(p.chunk_id);
+        if let Some(r) = self.staged(|st| st.insert_placement(p, chunk_id)) {
+            return r;
+        }
         self.conn
             .prepare_cached(
                 "INSERT OR REPLACE INTO placements (chunk_id, copy, volume_id, partition, block, offset, stored_len)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
             )?
-            .execute(params![p.chunk_id, p.copy, p.volume_id, p.partition, p.block, p.offset, p.stored_len])?;
+            .execute(params![chunk_id, p.copy, p.volume_id, p.partition, p.block, p.offset, p.stored_len])?;
         Ok(())
     }
 
@@ -674,8 +886,70 @@ impl Catalog {
 
     /// Forget where copy `copy` holds an object's data (a copy that could not take all of it).
     pub fn drop_placements(&self, object_id: i64, copy: i64) -> Result<()> {
+        let object_id = self.real_object(object_id);
+        let chunks: Vec<i64> = self.conn.prepare_cached("SELECT id FROM chunks WHERE object_id = ?1")?.query_map([object_id], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+        if let Some(r) = self.staged(|st| st.drop_placements(object_id, copy, &chunks, false)) {
+            return r;
+        }
         self.conn.execute("DELETE FROM placements WHERE copy = ?2 AND chunk_id IN (SELECT id FROM chunks WHERE object_id = ?1)", params![object_id, copy])?;
         Ok(())
+    }
+
+    /// Forget where the cartridge being recorded holds an object's data as copy `copy`; what
+    /// the catalog has from other cartridges stays.
+    pub fn drop_staged_placements(&self, object_id: i64, copy: i64) -> Result<()> {
+        let object_id = self.real_object(object_id);
+        let chunks: Vec<i64> = self.conn.prepare_cached("SELECT id FROM chunks WHERE object_id = ?1")?.query_map([object_id], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+        self.staged(|st| st.drop_placements(object_id, copy, &chunks, true)).unwrap_or(Ok(()))
+    }
+
+    /// Chunk `seq` of an object, if it is known.
+    pub fn chunk(&self, object_id: i64, seq: i64) -> Result<Option<ChunkRow>> {
+        let object_id = self.real_object(object_id);
+        let sql = format!("SELECT {CHUNK_COLS} FROM chunks c WHERE c.object_id = ?1 AND c.seq = ?2");
+        if let Some(c) = self.conn.prepare_cached(&sql)?.query_row([object_id, seq], chunk_row).optional()? {
+            return Ok(Some(c));
+        }
+        self.staged(|st| st.chunk(object_id, seq)).unwrap_or(Ok(None))
+    }
+
+    /// Whether any cartridge is known to hold a chunk.
+    pub fn is_placed(&self, chunk_id: i64) -> Result<bool> {
+        let chunk_id = self.real_chunk(chunk_id);
+        Ok(self.conn.prepare_cached("SELECT EXISTS (SELECT 1 FROM placements WHERE chunk_id = ?1)")?.query_row([chunk_id], |r| r.get(0))?
+            || self.staged(|st| st.is_placed(chunk_id)).unwrap_or(Ok(false))?)
+    }
+
+    /// The parts (offset, length) of an object's own data that some cartridge holds, in order.
+    pub fn placed_ranges(&self, object_id: i64) -> Result<Vec<(i64, i64)>> {
+        let object_id = self.real_object(object_id);
+        let mut chunks: Vec<(i64, i64, i64)> = self
+            .conn
+            .prepare_cached("SELECT id, offset, raw_len FROM chunks WHERE object_id = ?1")?
+            .query_map([object_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        chunks.extend(self.staged(|st| st.chunk_ranges(object_id)).transpose()?.unwrap_or_default());
+        let mut out = Vec::new();
+        for (id, offset, len) in chunks {
+            if self.is_placed(id)? {
+                out.push((offset, len));
+            }
+        }
+        out.sort();
+        Ok(out)
+    }
+
+    /// Whether copy `copy` holds all the data of a session: a copy that was cut short, or was
+    /// made from source files that had changed, does not.
+    pub fn whole_copy(&self, session_id: i64, copy: i64) -> Result<bool> {
+        Ok(self.conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM session_volumes WHERE session_id = ?1 AND copy = ?2)
+               AND NOT EXISTS (SELECT 1 FROM objects o CROSS JOIN chunks c ON c.object_id = o.id WHERE o.session_id = ?1
+                 AND EXISTS (SELECT 1 FROM placements p WHERE p.chunk_id = c.id)
+                 AND NOT EXISTS (SELECT 1 FROM placements p WHERE p.chunk_id = c.id AND p.copy = ?2))",
+            params![session_id, copy],
+            |r| r.get(0),
+        )?)
     }
 
     /// The data records of copy `copy` of a session, in the order they lie on tape: every
@@ -773,11 +1047,37 @@ impl Catalog {
             .collect::<rusqlite::Result<_>>()?)
     }
 
+    /// Every place `chunk` is at, lowest copy first.
+    pub fn chunk_copies(&self, chunk: &ChunkRow) -> Result<Vec<ChunkPlacement>> {
+        let mut st = self.conn.prepare_cached(
+            "SELECT p.copy, p.volume_id, p.partition, p.block, p.offset, p.stored_len, v.barcode
+             FROM placements p JOIN volumes v ON v.id = p.volume_id WHERE p.chunk_id = ?1 ORDER BY p.copy",
+        )?;
+        Ok(st
+            .query_map([chunk.id], |r| {
+                Ok(ChunkPlacement {
+                    chunk: chunk.clone(),
+                    placement: Placement {
+                        chunk_id: chunk.id,
+                        copy: r.get(0)?,
+                        volume_id: r.get(1)?,
+                        partition: r.get(2)?,
+                        block: r.get(3)?,
+                        offset: r.get(4)?,
+                        stored_len: r.get(5)?,
+                    },
+                    barcode: r.get(6)?,
+                })
+            })?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
     /// Every chunk placed on a volume, in tape order: (placement, chunk, session id).
     pub fn volume_placements(&self, volume_id: i64) -> Result<Vec<(Placement, ChunkRow, i64)>> {
         let mut st = self.conn.prepare(
             "SELECT p.chunk_id, p.copy, p.volume_id, p.partition, p.block, p.offset,
-                    c.object_id, c.seq, c.offset, c.raw_len, c.stored_len, c.codec, c.blake3, o.session_id, c.pack_offset
+                    c.object_id, c.seq, c.offset, c.raw_len, c.stored_len, c.codec, c.blake3, o.session_id, c.pack_offset,
+                    p.stored_len
              FROM placements p JOIN chunks c ON c.id = p.chunk_id JOIN objects o ON o.id = c.object_id
              WHERE p.volume_id = ?1 ORDER BY p.partition, p.block, p.offset",
         )?;
@@ -791,7 +1091,7 @@ impl Catalog {
                         partition: r.get(3)?,
                         block: r.get(4)?,
                         offset: r.get(5)?,
-                        stored_len: None,
+                        stored_len: r.get(15)?,
                     },
                     ChunkRow {
                         id: r.get(0)?,
@@ -829,6 +1129,33 @@ impl Catalog {
                 object_row,
             )?
             .collect::<rusqlite::Result<_>>()?;
+        let paths = self.full_paths(rows.iter().map(|o| o.path_id))?;
+        let mut out: Vec<(Vec<u8>, ObjectRow)> = rows.into_iter().map(|o| (paths[&o.path_id].clone(), o)).collect();
+        out.sort_by(|a, b| a.0.cmp(&b.0));
+        Ok(out)
+    }
+
+    /// The versions under `prefix` (inclusive) that are the newest of their path in `view` but
+    /// that it does not show, as their data is not held; with full paths. Views show an older
+    /// version instead, or nothing. (A view of one session shows every version: none then.)
+    ///
+    /// Reads each version under `prefix` once, by path, and looks for a newer one only for the
+    /// few without data: less work than [`Catalog::resolve`] of the same folder.
+    pub fn passed_over(&self, prefix: i64, view: View) -> Result<Vec<(Vec<u8>, ObjectRow)>> {
+        if view.session.is_some() {
+            return Ok(Vec::new());
+        }
+        let shown = |s: &str| format!("{s}.status IN ('complete', 'partial') AND {s}.expired_at IS NULL AND (?2 IS NULL OR {s}.started <= ?2)");
+        let sql = format!(
+            "WITH RECURSIVE sub(id) AS (SELECT ?1 UNION ALL SELECT p.id FROM paths p JOIN sub ON p.parent = sub.id)
+             SELECT {OBJECT_COLS} FROM sub CROSS JOIN objects o ON o.path_id = sub.id JOIN sessions s ON s.id = o.session_id
+             WHERE NOT ({HELD}) AND {} AND NOT EXISTS (
+               SELECT 1 FROM objects n JOIN sessions t ON t.id = n.session_id
+               WHERE n.path_id = o.path_id AND {} AND (t.started > s.started OR (t.started = s.started AND n.id > o.id)))",
+            shown("s"),
+            shown("t")
+        );
+        let rows: Vec<ObjectRow> = self.conn.prepare_cached(&sql)?.query_map(params![prefix, view.as_of], object_row)?.collect::<rusqlite::Result<_>>()?;
         let paths = self.full_paths(rows.iter().map(|o| o.path_id))?;
         let mut out: Vec<(Vec<u8>, ObjectRow)> = rows.into_iter().map(|o| (paths[&o.path_id].clone(), o)).collect();
         out.sort_by(|a, b| a.0.cmp(&b.0));
@@ -1020,13 +1347,57 @@ impl Catalog {
         Ok(st.query_map([job], session_row)?.collect::<rusqlite::Result<_>>()?)
     }
 
+    /// Whether the directory `path`, empty now and with inode `ino` on device `dev`, had another
+    /// filesystem mounted on it when `job` (None: a session without one) on `host` last saved
+    /// it, with something in it. Device numbers may change from one boot to the next, so what
+    /// tells is that it was on another device than its parent directory in the same session;
+    /// for a source, whose parent is not saved, that it was on another one than now.
+    pub fn was_mounted(&self, path: &[u8], job: Option<&str>, host: &str, dev: i64, ino: i64) -> Result<bool> {
+        const OF_JOB: &str = "s.status IN ('complete', 'partial') AND s.expired_at IS NULL AND s.job IS ?2 AND s.host = ?3";
+        let Some(id) = self.lookup_path(path)? else { return Ok(false) };
+        let newest = |id: i64| -> Result<Option<(String, i64, i64)>> {
+            Ok(self
+                .conn
+                .prepare_cached(&format!(
+                    "SELECT o.kind, o.dev, o.ino FROM objects o JOIN sessions s ON s.id = o.session_id
+                     WHERE o.path_id = ?1 AND {OF_JOB} ORDER BY s.started DESC, o.id DESC LIMIT 1"
+                ))?
+                .query_row(params![id, job, host], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                .optional()?)
+        };
+        let Some((_, was_dev, _)) = newest(id)?.filter(|(kind, _, was)| kind == "dir" && *was != ino) else { return Ok(false) };
+        let with_parent: Option<(i64, i64, i64)> = self
+            .conn
+            .prepare_cached(&format!(
+                "SELECT o.dev, q.dev, q.path_id FROM paths p JOIN objects o ON o.path_id = p.id
+                   JOIN objects q ON q.path_id = p.parent AND q.session_id = o.session_id JOIN sessions s ON s.id = o.session_id
+                 WHERE p.id = ?1 AND o.kind = 'dir' AND q.kind = 'dir' AND {OF_JOB} ORDER BY s.started DESC, o.id DESC LIMIT 1"
+            ))?
+            .query_row(params![id, job, host], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .optional()?;
+        let mounted = match with_parent {
+            Some((own, of_parent, parent)) => own != of_parent && newest(parent)?.is_none_or(|p| p.1 != was_dev),
+            None => was_dev != dev,
+        };
+        if !mounted {
+            return Ok(false);
+        }
+        for (child, _) in self.child_paths(id)? {
+            if newest(child)?.is_some_and(|c| c.0 != "whiteout") {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     /// The newest object of every path among `sessions` (whiteouts included), with its
-    /// full path: the state an incremental session compares against.
+    /// full path: the state an incremental session compares against. Unlike the views it takes
+    /// the versions whose data is not held too, so that such a file is read again.
     pub fn state_of(&self, sessions: &[i64]) -> Result<Vec<(Vec<u8>, ObjectRow)>> {
         if sessions.is_empty() {
             return Ok(Vec::new());
         }
-        let ids = sessions.iter().map(|i| i.to_string()).collect::<Vec<_>>().join(",");
+        let ids = id_list(sessions);
         let sql = format!(
             "SELECT * FROM (
                SELECT {OBJECT_COLS}, ROW_NUMBER() OVER (PARTITION BY o.path_id ORDER BY s.started DESC, o.id DESC) AS rn
@@ -1044,7 +1415,7 @@ impl Catalog {
         if sessions.is_empty() {
             return Ok(out);
         }
-        let ids = sessions.iter().map(|i| i.to_string()).collect::<Vec<_>>().join(",");
+        let ids = id_list(sessions);
         let mut st = self.conn.prepare(&format!(
             "SELECT h.object_id, t.profile, t.kind, t.algo, h.digest
              FROM object_hashes h JOIN hash_types t ON t.id = h.type JOIN objects o ON o.id = h.object_id
@@ -1061,19 +1432,20 @@ impl Catalog {
     }
 
     /// Whether copy `copy` of every chunk of the object holding `object_id`'s data is on
-    /// tape.
-    pub fn placed(&self, object_id: i64, copy: i64) -> Result<bool> {
-        Ok(self.conn.prepare_cached(
+    /// tape, on cartridges other than those of `gone` (volume ids).
+    pub fn placed(&self, object_id: i64, copy: i64, gone: &[i64]) -> Result<bool> {
+        Ok(self.conn.prepare_cached(&format!(
             "SELECT NOT EXISTS (SELECT 1 FROM chunks c WHERE c.object_id = COALESCE((SELECT data_from FROM objects WHERE id = ?1), ?1)
-               AND NOT EXISTS (SELECT 1 FROM placements p WHERE p.chunk_id = c.id AND p.copy = ?2))",
-        )?
+               AND NOT EXISTS (SELECT 1 FROM placements p WHERE p.chunk_id = c.id AND p.copy = ?2 AND p.volume_id NOT IN ({})))",
+            id_list(gone)
+        ))?
         .query_row(params![object_id, copy], |r| r.get(0))?)
     }
 
     /// An archived file of `size` bytes with content digest `digest` (algorithm `algo`)
-    /// whose data copy `copy` holds, from a session that is not expired: (the object holding
-    /// the data, that object's session uuid).
-    pub fn find_content(&self, algo: &str, digest: &str, size: i64, copy: i64) -> Result<Option<(ObjectRow, String)>> {
+    /// whose data copy `copy` holds (on cartridges other than those of `gone`), from a session
+    /// that is not expired: (the object holding the data, that object's session uuid).
+    pub fn find_content(&self, algo: &str, digest: &str, size: i64, copy: i64, gone: &[i64]) -> Result<Option<(ObjectRow, String)>> {
         let sql = format!(
             "SELECT {OBJECT_COLS}, s.uuid FROM object_hashes h JOIN hash_types t ON t.id = h.type
                JOIN objects o ON o.id = h.object_id JOIN sessions s ON s.id = o.session_id
@@ -1087,7 +1459,7 @@ impl Catalog {
             .query_map(params![algo, digest_value(digest), size], |r| Ok((object_row(r)?, r.get(23)?)))?
             .collect::<rusqlite::Result<_>>()?;
         for (o, uuid) in found {
-            if self.placed(o.id, copy)? {
+            if self.placed(o.id, copy, gone)? {
                 return Ok(Some((o, uuid)));
             }
         }
@@ -1191,6 +1563,11 @@ impl Catalog {
     pub fn copy_to(&self, dest: &Path) -> Result<()> {
         let tmp = dest.with_extension("tmp-copy");
         let _ = std::fs::remove_file(&tmp);
+        crate::private::touch(&tmp)?;
+        // One that replaces an earlier copy is for whoever could read that.
+        if let Ok(md) = std::fs::metadata(dest) {
+            std::fs::set_permissions(&tmp, md.permissions())?;
+        }
         self.conn.execute("VACUUM INTO ?1", [tmp.to_string_lossy()])?;
         std::fs::rename(&tmp, dest)?;
         Ok(())
@@ -1359,6 +1736,28 @@ mod tests {
     }
 
     #[test]
+    fn sessions_by_name() {
+        let c = Catalog::in_memory().unwrap();
+        let new = |uuid: &str| c.create_session(&SessionRow { uuid: uuid.into(), level: "full".into(), sources: "[]".into(), ..Default::default() }).unwrap();
+        let ids = [new("2abc0000-0000"), new("abcd1111-0000"), new("abcd2222-0000"), new("12345678-0000"), new("12345678")];
+        let name = |k: &str| c.session(k).map(|s| s.map(|s| s.id)).map_err(|e| e.to_string());
+        assert_eq!(name("abcd1"), Ok(Some(ids[1])));
+        assert_eq!(name("ABCD2222"), Ok(Some(ids[2])));
+        assert_eq!(name("12345678"), Ok(Some(ids[4])), "a whole UUID before the start of another");
+        assert_eq!(name("12345678-"), Ok(Some(ids[3])));
+        // A number is one, though a UUID starts with it.
+        assert_eq!(name("2"), Ok(Some(ids[1])));
+        assert_eq!(name("2a"), Ok(Some(ids[0])));
+        let e = name("abcd").unwrap_err();
+        assert!(e.contains("2 sessions start with abcd: abcd1111-0000, abcd2222-0000"), "{e}");
+        for none in ["", " ", "%", "abcd%", "_bcd1111", "99", "zz"] {
+            assert_eq!(name(none), Ok(None), "{none:?}");
+        }
+        assert_eq!(c.session_by_id(ids[1]).unwrap().unwrap().uuid, "abcd1111-0000");
+        assert!(c.session_by_id(99).unwrap().is_none());
+    }
+
+    #[test]
     fn sessions_views_and_export() {
         let dir = tempfile::tempdir().unwrap();
         let c = Catalog::open(&dir.path().join("c.db")).unwrap();
@@ -1511,5 +1910,91 @@ mod tests {
             assert_eq!(names(data, view), [("photos".into(), true), ("tmp".into(), false)]);
         }
         assert!(names(tmp, View { as_of: Some(250), session: None }).is_empty());
+    }
+
+    /// Versions whose data is not held stay out of every view but that of their own session;
+    /// an incremental session still compares with them, so that it reads the files again.
+    #[test]
+    fn versions_without_data_are_passed_over() {
+        let c = Catalog::in_memory().unwrap();
+        let session = |started, status: &str| {
+            c.create_session(&SessionRow {
+                uuid: format!("uuid-{started}"),
+                level: "full".into(),
+                started,
+                status: status.into(),
+                host: "h".into(),
+                sources: "[]".into(),
+                ..Default::default()
+            })
+            .unwrap()
+        };
+        let (first, second, third) = (session(100, "complete"), session(200, "partial"), session(300, "complete"));
+        let dir = c.intern_path(b"/data/docs").unwrap();
+        c.insert_object(&obj(first, dir, 0, "dir", 0)).unwrap();
+        let mut seq = 0;
+        let mut add = |session, path: i64, kind: &str, status: &str| {
+            seq += 1;
+            c.insert_object(&ObjectRow { status: status.into(), ..obj(session, path, seq, kind, 10) }).unwrap()
+        };
+        let path = |name: &str| c.path_child(dir, name.as_bytes()).unwrap();
+        let bad = ["truncated", "unreadable", "lost", "unresolved"];
+        let mut held = Vec::new();
+        for status in bad {
+            held.push((path(status), add(first, path(status), "file", "ok"), add(second, path(status), "file", status)));
+        }
+        // Read while it changed: its data is held.
+        add(first, path("changed"), "file", "ok");
+        let changed = add(second, path("changed"), "file", "changed");
+        // Never read; read again later; deleted before it could be read again.
+        let never = add(second, path("never"), "file", "unreadable");
+        add(second, path("again"), "file", "unreadable");
+        let again = add(third, path("again"), "file", "ok");
+        add(second, path("deleted"), "file", "unreadable");
+        add(third, path("deleted"), "whiteout", "ok");
+
+        let latest = View::default();
+        for (p, good, _) in &held {
+            assert_eq!(c.latest(*p, latest).unwrap().unwrap().id, *good);
+        }
+        assert_eq!(c.latest(path("changed"), latest).unwrap().unwrap().id, changed);
+        assert_eq!(c.latest(path("again"), latest).unwrap().unwrap().id, again);
+        assert!(c.latest(path("never"), latest).unwrap().is_none());
+        let names = |rows: Vec<Vec<u8>>| rows.into_iter().map(|n| String::from_utf8_lossy(&n).rsplit('/').next().unwrap().to_string()).collect::<Vec<_>>();
+        let shown = ["again", "changed", "lost", "truncated", "unreadable", "unresolved"];
+        assert_eq!(names(c.children(dir, latest).unwrap().into_iter().map(|e| e.1).collect()), shown);
+        assert_eq!(names(c.entries(dir, latest).unwrap().into_iter().map(|e| e.1).collect()), shown);
+        assert_eq!(c.resolve(dir, latest).unwrap().len(), 1 + shown.len());
+        assert_eq!(c.summarize(dir, latest).unwrap().sessions.iter().map(|s| s.1).sum::<i64>(), shown.len() as i64);
+        // What last backed up a file is the session that has its data.
+        let last = c.last_backups(dir, latest).unwrap();
+        assert_eq!(last[&path("lost")].0, first);
+        assert_eq!(last[&path("changed")].0, second);
+        assert!(!last.contains_key(&path("never")));
+
+        // Which were left out: the newest versions only, below a folder or of one file.
+        let over = |id, view| c.passed_over(id, view).unwrap();
+        assert_eq!(names(over(dir, latest).into_iter().map(|(p, _)| p).collect()), ["lost", "never", "truncated", "unreadable", "unresolved"]);
+        assert!(over(dir, latest).iter().all(|(_, o)| o.session_id == second && o.not_held().is_some()));
+        assert_eq!(over(path("never"), latest)[0].1.id, never);
+        assert!(over(path("again"), latest).is_empty());
+        let then = |t| View { as_of: Some(t), session: None };
+        assert_eq!(names(over(dir, then(250)).into_iter().map(|(p, _)| p).collect()).len(), 7, "again and deleted as well");
+        assert!(over(dir, then(150)).is_empty());
+
+        // The session asked for shows what it recorded.
+        let own = View { as_of: None, session: Some(second) };
+        for (p, _, version) in &held {
+            let o = c.latest(*p, own).unwrap().unwrap();
+            assert_eq!((o.id, o.not_held().is_some()), (*version, true));
+        }
+        assert!(over(dir, own).is_empty());
+        // Of a partial session, what a later run should save again counts; what it never had not.
+        assert_eq!(c.uncovered_entries(second).unwrap(), 2, "truncated and changed");
+
+        let state: HashMap<Vec<u8>, String> = c.state_of(&[first, second]).unwrap().into_iter().map(|(p, o)| (p, o.status)).collect();
+        for status in bad {
+            assert_eq!(state[format!("/data/docs/{status}").as_bytes()], status);
+        }
     }
 }

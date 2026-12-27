@@ -9,25 +9,25 @@
 //! the daemon tracks, recorded as runs of the pseudo-job `@KIND` with their logs.
 //!
 //! Access needs the token in the state directory (`ltoarc daemon url` prints a link that
-//! logs in with it): sent as a cookie (HttpOnly, SameSite=Strict) or as `Authorization:
-//! Bearer TOKEN`. Requests that change anything are POSTs carrying `X-Ltoarc: 1`, which a
+//! logs in with it), sent as `Authorization: Bearer TOKEN`, or a login made with it, whose id
+//! is in a cookie (HttpOnly, SameSite=Strict). Requests that change anything are POSTs carrying `X-Ltoarc: 1`, which a
 //! page on another site cannot send. Bind to loopback, or put a TLS proxy in front.
 
 use std::collections::{BTreeMap, HashMap};
 use std::time::Duration;
 use std::ffi::OsString;
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 
-use anyhow::{anyhow, Result};
+use anyhow::{anyhow, Context as _, Result};
 use chrono::Local;
 use globset::Glob;
-use ltoarc_catalog::{Catalog, DriveRow, LibraryRow, ObjectRow, SessionRow, StatsRow, View, VolumeRow, ROOT_PATH};
+use ltoarc_catalog::{private, Catalog, DriveRow, LibraryRow, ObjectRow, SessionRow, StatsRow, View, VolumeRow, ROOT_PATH};
 use serde_json::{json, Value};
-use tiny_http::{Header, Method, Request, Response, Server};
 
-use crate::daemon::{Shared, Task};
+use crate::daemon::{Shared, Task, Unrecorded};
+use crate::http::{serve, Method, Patience, Reply, Request};
 use crate::lease::{Leases, Priority};
 
 pub struct Web {
@@ -52,26 +52,20 @@ const LIST_MAX: usize = 5000;
 /// Log bytes a request returns at most.
 const LOG_CHUNK: u64 = 256 << 10;
 
-/// Serve on `addr` with a few worker threads (each with its own catalog connection); returns
-/// the address bound.
+/// Serve on `addr`, with a few workers (each with its own catalog connection) for all requests;
+/// returns the address bound.
 pub fn start(addr: &str, web: Web) -> Result<String> {
-    let server = Arc::new(Server::http(addr).map_err(|e| anyhow!("web interface on {addr}: {e}"))?);
-    let bound = server.server_addr().to_ip().map_or_else(|| addr.to_string(), |a| a.to_string());
-    let web = Arc::new(web);
+    // (One for as long as the daemon runs.)
+    let web: &'static Web = Box::leak(Box::new(web));
+    let listener = std::net::TcpListener::bind(addr).with_context(|| format!("web interface on {addr}"))?;
+    let mut idle = Vec::new();
     for _ in 0..4 {
-        let (server, web) = (server.clone(), web.clone());
-        std::thread::spawn(move || {
-            let cat = match Catalog::open(&web.catalog) {
-                Ok(c) => c,
-                Err(e) => return eprintln!("ltoarcd web: {e:#}"),
-            };
-            let w = Worker { leases: Leases::new(web.lock_dir.clone(), Priority::Interactive, "ltoarcd web"), web: &web, cat };
-            while let Ok(rq) = server.recv() {
-                w.handle(rq);
-            }
-        });
+        let cat = Catalog::open(&web.catalog)?;
+        cat.wait_at_most(crate::daemon::CATALOG_WAIT)?;
+        idle.push(Worker { leases: Leases::new(web.lock_dir.clone(), Priority::Interactive, "ltoarcd web"), web, cat });
     }
-    Ok(bound)
+    let site = Site { web, logins: Logins::load(web.state.join("web.logins"), &web.token), idle: Mutex::new(idle), freed: Condvar::new() };
+    Ok(serve(listener, Patience::default(), move |rq| site.answer(rq))?.to_string())
 }
 
 /// An error with the HTTP status to answer it with.
@@ -90,26 +84,12 @@ fn http(code: u16, msg: impl Into<String>) -> anyhow::Error {
     Status(code, msg.into()).into()
 }
 
-type Reply = Response<std::io::Cursor<Vec<u8>>>;
-
-fn header(name: &str, value: &str) -> Header {
-    Header::from_bytes(name.as_bytes(), value.as_bytes()).expect("valid header")
-}
-
-fn reply(code: u16, ctype: &str, body: Vec<u8>) -> Reply {
-    Response::from_data(body).with_status_code(code).with_header(header("Content-Type", ctype))
-}
-
 fn json_reply(code: u16, v: &Value) -> Reply {
-    reply(code, "application/json", serde_json::to_vec(v).unwrap_or_default()).with_header(header("Cache-Control", "no-store"))
+    Reply::new(code, "application/json", serde_json::to_vec(v).unwrap_or_default()).with("Cache-Control", "no-store")
 }
 
 fn error_reply(code: u16, msg: &str) -> Reply {
     json_reply(code, &json!({ "error": msg }))
-}
-
-fn request_header<'r>(rq: &'r Request, name: &str) -> Option<&'r str> {
-    rq.headers().iter().find(|h| h.field.as_str().as_str().eq_ignore_ascii_case(name)).map(|h| h.value.as_str())
 }
 
 fn same(a: &str, b: &str) -> bool {
@@ -331,29 +311,60 @@ struct Worker<'w> {
     leases: Leases,
 }
 
-impl Worker<'_> {
-    fn handle(&self, mut rq: Request) {
-        let url = rq.url().to_string();
-        let (path, query) = url.split_once('?').unwrap_or((&url, ""));
-        let q = parse_query(query);
-        let method = rq.method().clone();
-        let resp = match (&method, path) {
-            (Method::Get, "/") | (Method::Get, "/index.html") => reply(200, "text/html; charset=utf-8", INDEX.into()),
-            (Method::Get, "/app.js") => reply(200, "text/javascript; charset=utf-8", APP.into()),
-            (Method::Get, "/style.css") => reply(200, "text/css; charset=utf-8", STYLE.into()),
-            (Method::Get, "/icon.svg") => reply(200, "image/svg+xml", ICON.into()),
-            (Method::Post, "/api/login") => self.login(&mut rq),
+/// What every request is answered from: the pages, the logins, and the workers, one of which a
+/// request has only while its answer is made. Reading from and writing to a slow client takes
+/// none.
+struct Site {
+    web: &'static Web,
+    logins: Logins,
+    idle: Mutex<Vec<Worker<'static>>>,
+    freed: Condvar,
+}
+
+/// A worker, until it goes back.
+struct Busy<'s>(&'s Site, Option<Worker<'static>>);
+
+impl Drop for Busy<'_> {
+    fn drop(&mut self) {
+        self.0.idle.lock().unwrap_or_else(|e| e.into_inner()).extend(self.1.take());
+        self.0.freed.notify_one();
+    }
+}
+
+impl Site {
+    fn worker(&self) -> Busy<'_> {
+        let mut idle = self.idle.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if let Some(w) = idle.pop() {
+                return Busy(self, Some(w));
+            }
+            idle = self.freed.wait(idle).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
+    fn answer(&self, rq: &mut Request) -> Reply {
+        let target = rq.target.clone();
+        let (path, query) = target.split_once('?').unwrap_or((&target, ""));
+        let r = match (rq.method, path) {
+            (Method::Get, "/") | (Method::Get, "/index.html") => Reply::new(200, "text/html; charset=utf-8", INDEX.into()),
+            (Method::Get, "/app.js") => Reply::new(200, "text/javascript; charset=utf-8", APP.into()),
+            (Method::Get, "/style.css") => Reply::new(200, "text/css; charset=utf-8", STYLE.into()),
+            (Method::Get, "/icon.svg") => Reply::new(200, "image/svg+xml", ICON.into()),
+            (Method::Post, "/api/login") => self.login(rq),
             (Method::Post, "/api/logout") => {
-                json_reply(200, &json!({})).with_header(header("Set-Cookie", "ltoarc=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0"))
+                if let Some(id) = login_cookie(rq) {
+                    self.logins.end(id);
+                }
+                json_reply(200, &json!({})).with("Set-Cookie", "ltoarc=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0")
             }
             (m, p) if p.starts_with("/api/") => {
-                if !self.authorized(&rq) {
+                if !self.authorized(rq) {
                     error_reply(401, "log in first")
-                } else if *m == Method::Post && request_header(&rq, "X-Ltoarc") != Some("1") {
+                } else if m == Method::Post && rq.header("X-Ltoarc") != Some("1") {
                     error_reply(403, "requests that change something need the X-Ltoarc: 1 header")
                 } else {
-                    let body = if *m == Method::Post { read_json(&mut rq) } else { Ok(Value::Null) };
-                    match body.and_then(|b| self.api(m, p, &q, b)) {
+                    let body = if m == Method::Post { read_json(rq, 1 << 20) } else { Ok(Value::Null) };
+                    match body.and_then(|b| self.worker().1.as_ref().expect("a worker not given back").api(&m, p, &parse_query(query), b)) {
                         Ok(v) => json_reply(200, &v),
                         Err(e) => match e.downcast_ref::<Status>() {
                             Some(s) => error_reply(s.0, &s.1),
@@ -364,32 +375,96 @@ impl Worker<'_> {
             }
             _ => error_reply(404, "not found"),
         };
-        let resp = resp
-            .with_header(header("X-Content-Type-Options", "nosniff"))
-            .with_header(header("Referrer-Policy", "no-referrer"))
-            .with_header(header(
-                "Content-Security-Policy",
-                "default-src 'self'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'; form-action 'self'",
-            ));
-        let _ = rq.respond(resp);
+        r.with("X-Content-Type-Options", "nosniff")
+            .with("Referrer-Policy", "no-referrer")
+            .with("Content-Security-Policy", "default-src 'self'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
     }
 
     fn authorized(&self, rq: &Request) -> bool {
-        let bearer = request_header(rq, "Authorization").and_then(|v| v.strip_prefix("Bearer ")).map(str::trim);
-        let cookie = request_header(rq, "Cookie")
-            .and_then(|c| c.split(';').map(str::trim).find_map(|kv| kv.strip_prefix("ltoarc=")));
-        bearer.or(cookie).is_some_and(|t| same(t, &self.web.token))
+        match rq.header("Authorization").and_then(|v| v.strip_prefix("Bearer ")) {
+            Some(t) => same(t.trim(), &self.web.token),
+            None => login_cookie(rq).is_some_and(|id| self.logins.holds(id)),
+        }
     }
 
     fn login(&self, rq: &mut Request) -> Reply {
-        let token = read_json(rq).ok().and_then(|b| b["token"].as_str().map(str::to_string)).unwrap_or_default();
+        let token = read_json(rq, 4096).ok().and_then(|b| b["token"].as_str().map(str::to_string)).unwrap_or_default();
         if !same(token.trim(), &self.web.token) {
             return error_reply(401, "wrong token");
         }
-        json_reply(200, &json!({}))
-            .with_header(header("Set-Cookie", &format!("ltoarc={}; HttpOnly; SameSite=Strict; Path=/; Max-Age=31536000", self.web.token)))
+        json_reply(200, &json!({})).with("Set-Cookie", format!("ltoarc={}; HttpOnly; SameSite=Strict; Path=/; Max-Age={LOGIN_SECS}", self.logins.begin()))
+    }
+}
+
+fn login_cookie<'r>(rq: &'r Request) -> Option<&'r str> {
+    rq.header("Cookie")?.split(';').map(str::trim).find_map(|kv| kv.strip_prefix("ltoarc="))
+}
+
+/// How long a login lasts.
+const LOGIN_SECS: i64 = 30 * 86400;
+
+/// The browsers logged in. Each has an id of its own in its cookie, not the token: logging out
+/// ends that one wherever the cookie got to, and it ends by itself after [`LOGIN_SECS`]. They
+/// are kept in a file, to outlast the daemon, for as long as the token stays the same.
+struct Logins {
+    file: PathBuf,
+    /// The token they came with, by its hash.
+    of: String,
+    /// Until when each lasts, by id.
+    open: Mutex<HashMap<String, i64>>,
+}
+
+impl Logins {
+    fn load(file: PathBuf, token: &str) -> Logins {
+        let mut h = ltoarc_engine::hash::Algo::parse("blake3").expect("built in").hasher();
+        h.update(token.as_bytes());
+        let of = h.finish();
+        let v: Value = std::fs::read(&file).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+        let open = match (v["of"] == of.as_str(), v["logins"].as_object()) {
+            (true, Some(l)) => l.iter().filter_map(|(id, until)| Some((id.clone(), until.as_i64()?))).collect(),
+            _ => HashMap::new(),
+        };
+        Logins { file, of, open: Mutex::new(open) }
     }
 
+    fn change(&self, f: impl FnOnce(&mut HashMap<String, i64>)) {
+        let mut open = self.open.lock().unwrap_or_else(|e| e.into_inner());
+        f(&mut open);
+        let now = Local::now().timestamp();
+        open.retain(|_, until| *until > now);
+        let tmp = self.file.with_extension("tmp");
+        let saved = private::file(&tmp)
+            .and_then(|mut f| f.write_all(json!({ "of": self.of, "logins": *open }).to_string().as_bytes()))
+            .and_then(|()| std::fs::rename(&tmp, &self.file));
+        if let Err(e) = saved {
+            eprintln!("ltoarcd: warning: logins to the web interface will not outlast the daemon: {}: {e}", self.file.display());
+        }
+    }
+
+    /// A new one: its id.
+    fn begin(&self) -> String {
+        let id = format!("{}{}", uuid::Uuid::new_v4().simple(), uuid::Uuid::new_v4().simple());
+        self.change(|open| {
+            open.insert(id.clone(), Local::now().timestamp() + LOGIN_SECS);
+        });
+        id
+    }
+
+    fn holds(&self, id: &str) -> bool {
+        let now = Local::now().timestamp();
+        self.open.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|(k, until)| same(k, id) && *until > now)
+    }
+
+    fn end(&self, id: &str) {
+        if self.holds(id) {
+            self.change(|open| {
+                open.remove(id);
+            });
+        }
+    }
+}
+
+impl Worker<'_> {
     fn api(&self, m: &Method, path: &str, q: &HashMap<String, String>, body: Value) -> Result<Value> {
         match (m, path) {
             (Method::Get, "/api/overview") => self.overview(),
@@ -1339,30 +1414,43 @@ impl Worker<'_> {
             }
             k => return Err(http(400, format!("no task kind {k}"))),
         };
-        let mut sh = self.web.shared.lock().unwrap();
-        if sh.stopping {
-            return Err(http(409, "the scheduler is stopping"));
+        {
+            let mut sh = self.web.shared.lock().unwrap();
+            if sh.stopping {
+                return Err(http(409, "the scheduler is stopping"));
+            }
+            // A stop waits for it from here on.
+            sh.starting += 1;
         }
+        // Without the lock: the catalog can be busy for half a minute, and the scheduler and
+        // every other request would wait with this one.
         let now = Local::now();
         let log = self.web.state.join("logs").join(format!("@{kind}")).join(format!("{}.log", now.format("%Y%m%dT%H%M%S%.3f")));
         // A task's run is named by what it does.
-        let run_id = self.cat.start_job_run(&format!("@{kind}"), &title, Some(&log.to_string_lossy()))?;
-        if let Some(rq) = &request {
-            let saved = std::fs::create_dir_all(log.parent().unwrap()).and_then(|_| std::fs::write(request_file(&log), rq.to_string()));
-            if let Err(e) = saved {
-                eprintln!("ltoarcd: warning: could not keep the request of {title}: {e}");
+        let started = self.cat.start_job_run(&format!("@{kind}"), &title, Some(&log.to_string_lossy())).map(|run_id| {
+            if let Some(rq) = &request {
+                let saved = private::dir(log.parent().unwrap()).and_then(|_| private::file(&request_file(&log))).and_then(|mut f| f.write_all(rq.to_string().as_bytes()));
+                if let Err(e) = saved {
+                    eprintln!("ltoarcd: warning: could not keep the request of {title}: {e}");
+                }
             }
-        }
-        let title_env = OsString::from(&title);
-        let child = match crate::daemon::spawn_ltoarc(&self.web.exe, &self.web.child_args, &args, &log, &[("LTOARC_TASK", &title_env)]) {
-            Ok(c) => c,
+            let title_env = OsString::from(&title);
+            (run_id, crate::daemon::spawn_ltoarc(&self.web.exe, &self.web.child_args, &args, &log, &[("LTOARC_TASK", &title_env)]))
+        });
+        let mut sh = self.web.shared.lock().unwrap();
+        sh.starting -= 1;
+        let (run_id, child) = started?;
+        match child {
+            Ok(child) => {
+                println!("ltoarcd: task {title} (pid {}); log {}", child.id(), log.display());
+                sh.tasks.push(Task { run_id, kind: kind.clone(), title: title.clone(), child, since: now, log });
+            }
             Err(e) => {
-                self.cat.end_job_run(run_id, "failed", &format!("could not start: {e:#}"))?;
+                let summary = format!("could not start: {e:#}");
+                sh.unrecorded.push(Unrecorded { name: format!("task {title}"), run_id: Some(run_id), log, status: "failed", summary, said: false });
                 return Err(e);
             }
-        };
-        println!("ltoarcd: task {title} (pid {}); log {}", child.id(), log.display());
-        sh.tasks.push(Task { run_id, kind: kind.clone(), title: title.clone(), child, since: now, log });
+        }
         Ok(json!({ "run": run_id, "title": title }))
     }
 
@@ -1441,9 +1529,8 @@ fn progress(log: &Path) -> Option<String> {
     text.lines().rev().map(str::trim).find(|l| !l.is_empty()).map(|l| l.chars().take(200).collect())
 }
 
-fn read_json(rq: &mut Request) -> Result<Value> {
-    let mut body = Vec::new();
-    rq.as_reader().take(1 << 20).read_to_end(&mut body)?;
+fn read_json(rq: &mut Request, max: u64) -> Result<Value> {
+    let body = rq.body(max).map_err(|(code, why)| http(code, why))?;
     if body.is_empty() {
         return Ok(json!({}));
     }
@@ -1453,6 +1540,29 @@ fn read_json(rq: &mut Request) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn logins_end_and_last() {
+        let d = tempfile::tempdir().unwrap();
+        let file = d.path().join("web.logins");
+        let l = Logins::load(file.clone(), "token");
+        let (a, b) = (l.begin(), l.begin());
+        assert!(a != b && l.holds(&a) && l.holds(&b) && !l.holds("token") && !l.holds(""));
+        l.end(&a);
+        assert!(!l.holds(&a) && l.holds(&b));
+        // The daemon starts again; then with another token.
+        assert!(Logins::load(file.clone(), "token").holds(&b));
+        assert!(!Logins::load(file.clone(), "other").holds(&b));
+        let mode = std::os::unix::fs::PermissionsExt::mode(&std::fs::metadata(&file).unwrap().permissions());
+        assert_eq!(mode & 0o077, 0, "{mode:o}");
+        assert!(!std::fs::read_to_string(&file).unwrap().contains("token"));
+        // One that ran out, also while the daemon ran.
+        *l.open.lock().unwrap().get_mut(&b).unwrap() = Local::now().timestamp() - 1;
+        assert!(!l.holds(&b));
+        let c = l.begin();
+        let again = Logins::load(file, "token");
+        assert!(again.holds(&c) && again.open.lock().unwrap().len() == 1);
+    }
 
     #[test]
     fn query_decoding() {

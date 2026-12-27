@@ -1,14 +1,19 @@
 //! Local catalog (SQLite): hardware, volumes, wear statistics, events.
 //! Later phases add sessions, objects, chunks and placements.
 
+use std::cell::{Cell, RefCell};
 use std::path::Path;
+use std::time::Duration;
 
 use rusqlite::{params, Connection, OptionalExtension, Row};
 use serde_json::Value;
 
+pub mod private;
 pub mod archive;
+mod stage;
 
 pub use archive::{ChunkPlacement, ChunkRow, FolderSummary, HashRow, JobRun, ObjectRow, Placement, SessionRow, SessionVolume, View, ROOT_PATH};
+pub use stage::{Merged, Part, Staging};
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -282,6 +287,13 @@ pub struct StatsRow {
 
 pub struct Catalog {
     conn: Connection,
+    /// Sessions being written, whose rows are not in the catalog yet (see [`stage`]).
+    stages: RefCell<Vec<stage::Stage>>,
+    /// Where the rows of those merged went.
+    moved: RefCell<stage::Moved>,
+    merging: Cell<Option<stage::Merge>>,
+    /// Number of the next stage.
+    serial: Cell<i64>,
 }
 
 fn library_row(r: &Row) -> rusqlite::Result<LibraryRow> {
@@ -355,11 +367,23 @@ const VOLUME_COLS: &str =
 /// Bytes of write-ahead log kept on disk once its contents are in the database.
 const WAL_KEEP: i64 = 64 << 20;
 
+/// How long a statement waits for another process's transaction. A session being written keeps
+/// its rows apart until a cartridge is finished (see [`stage`]); moving them into the catalog
+/// then takes about a minute per million files on a busy disk.
+pub(crate) const BUSY_TIMEOUT: Duration = Duration::from_secs(15 * 60);
+
 impl Catalog {
+    fn with(conn: Connection) -> Catalog {
+        Catalog { conn, stages: RefCell::default(), moved: RefCell::default(), merging: Cell::new(None), serial: Cell::new(0) }
+    }
+
     pub fn open(path: &Path) -> Result<Catalog> {
         if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir)?;
+            private::dir(dir)?;
         }
+        // (SQLite makes the files beside it like the catalog itself. A path nothing can be
+        // made at is SQLite's to complain about.)
+        let _ = private::touch(path);
         let conn = Connection::open(path)?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
         // The write-ahead log is reused from the start after each checkpoint but never
@@ -376,7 +400,13 @@ impl Catalog {
         let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX | OpenFlags::SQLITE_OPEN_URI)?;
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
         conn.pragma_update(None, "query_only", true)?;
-        Ok(Catalog { conn })
+        Ok(Catalog::with(conn))
+    }
+
+    /// Have this connection wait no longer than `limit` for another process's transaction: for
+    /// a process that has more to do and can try again.
+    pub fn wait_at_most(&self, limit: Duration) -> Result<()> {
+        Ok(self.conn.busy_timeout(limit)?)
     }
 
     /// Stop what this connection runs once `budget` has passed (the query then fails with an
@@ -407,7 +437,7 @@ impl Catalog {
 
     fn init(conn: Connection) -> Result<Catalog> {
         conn.pragma_update(None, "foreign_keys", "ON")?;
-        conn.busy_timeout(std::time::Duration::from_secs(30))?;
+        conn.busy_timeout(BUSY_TIMEOUT)?;
         let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
         // Only the live catalog (in WAL mode) is worth compacting; one copied off a cartridge
         // is a temporary file.
@@ -432,7 +462,7 @@ impl Catalog {
             // rather than at the next write.
             let _ = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()));
         }
-        Ok(Catalog { conn })
+        Ok(Catalog::with(conn))
     }
 
     pub fn schema_version(&self) -> Result<i64> {
@@ -952,6 +982,20 @@ impl Catalog {
 
 #[cfg(test)]
 mod tests {
+    /// Another process's transaction is waited for as long as asked, and no longer.
+    #[test]
+    fn waits_at_most_as_long_as_asked() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("catalog.db");
+        let (busy, cat) = (Catalog::open(&path).unwrap(), Catalog::open(&path).unwrap());
+        cat.wait_at_most(Duration::from_millis(50)).unwrap();
+        busy.begin().unwrap();
+        let since = std::time::Instant::now();
+        assert!(cat.log_event("tape", "x", "y").is_err());
+        assert!(since.elapsed() < Duration::from_secs(60));
+        busy.commit().unwrap();
+        cat.log_event("tape", "x", "y").unwrap();
+    }
 
     /// A deadline stops a long query, the connection works on, and a deadline dropped in time
     /// stops nothing.
@@ -990,8 +1034,8 @@ mod tests {
             h.iter().map(|h| (h.profile.as_str(), h.kind.as_str(), h.digest.as_str())).collect::<Vec<_>>(),
             [("blake3", "content", "00ff10"), ("src", "fingerprint", "Not-Hex")]
         );
-        assert_eq!(c.find_content("blake3", "00ff10", 3, 1).unwrap().map(|(o, s)| (o.id, s)), Some((1, "u1".into())));
-        assert_eq!(c.find_content("blake3", "00ff11", 3, 1).unwrap(), None);
+        assert_eq!(c.find_content("blake3", "00ff10", 3, 1, &[]).unwrap().map(|(o, s)| (o.id, s)), Some((1, "u1".into())));
+        assert_eq!(c.find_content("blake3", "00ff11", 3, 1, &[]).unwrap(), None);
         let p = c.chunk_placements(1).unwrap();
         assert_eq!(p.iter().map(|p| (p.placement.copy, p.placement.block)).collect::<Vec<_>>(), [(1, 40), (2, 90)]);
         assert_eq!(c.chunks_at(1, 2, 90, 16).unwrap(), [7]);

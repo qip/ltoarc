@@ -18,6 +18,7 @@ use ltoarc_engine::walk::WalkOptions;
 use ltoarc_engine::{scan, verify};
 
 use crate::ctx::Ctx;
+use crate::outcome::Incomplete;
 use crate::sim::parse_size;
 use crate::table::{when, Table};
 use crate::tape;
@@ -561,7 +562,22 @@ pub fn backup(ctx: &Ctx, a: BackupArgs) -> Result<()> {
     // What the session will compare against: the plan leaves out what it will not save.
     let archived_sources: Vec<PathBuf> =
         opts.sources.iter().map(|s| std::fs::canonicalize(s).map(|c| opts.archived(&c))).collect::<std::io::Result<_>>()?;
-    let (mut prev, level) = ltoarc_engine::incr::previous_for(&ctx.cat, opts.job.as_deref(), opts.level, opts.resume, &archived_sources)?;
+    // With --overwrite, less what only the cartridges it may rewrite hold: they are rewritten
+    // one by one as the session reaches them, so whatever they alone have is saved again.
+    if a.overwrite {
+        let mut rewrite: Vec<String> = std::iter::once(&first).chain(queue.iter()).cloned().collect();
+        if let Some(t2) = &a.tape2 {
+            rewrite.extend(tape::tape_set(ctx, t2)?.into_iter().filter(|v| crate::ctx::usable(v, true)).map(|v| v.barcode));
+        }
+        opts.rewriting = rewrite.iter().map(|b| ctx.volume(b).map(|v| v.id)).collect::<Result<_>>()?;
+    }
+    let (mut prev, level) = ltoarc_engine::incr::previous_for(&ctx.cat, opts.job.as_deref(), opts.level, opts.resume, &archived_sources, &opts.rewriting)?;
+    if prev.left_out > 0 {
+        println!("again     {} earlier session(s) of the job are only on cartridges to overwrite: what they hold is saved again", prev.left_out);
+    }
+    if prev.lost > 0 {
+        println!("again     {} file(s) of earlier sessions have lost their data to a cartridge overwritten or forgotten, or are about to: saved again", prev.lost);
+    }
     if !opts.resume && level == ltoarc_engine::incr::Level::Full {
         if let Some(p) = ltoarc_engine::incr::resumable(&ctx.cat, opts.job.as_deref(), &archived_sources)? {
             println!(
@@ -622,22 +638,23 @@ pub fn backup(ctx: &Ctx, a: BackupArgs) -> Result<()> {
     let need = plan.as_ref().map(|p| p.bytes());
     let order: Vec<ltoarc_catalog::VolumeRow> = std::iter::once(&first).chain(queue.iter()).map(|b| ctx.volume(b)).collect::<Result<_>>()?;
     let k = crate::fit::show(ctx, &order, need, a.overwrite, "tapes")?;
-    let mut at_risk: Vec<ltoarc_catalog::VolumeRow> = order[..k.min(order.len())].to_vec();
+    let (now, later) = order.split_at(k.min(order.len()));
+    let (mut now, mut later) = (now.to_vec(), later.to_vec());
     if let Some(t2) = &a.tape2 {
         let ids: Vec<i64> = set.iter().map(|v| v.id).collect();
         let order2: Vec<ltoarc_catalog::VolumeRow> = tape::tape_set(ctx, t2)?.into_iter().filter(|v| crate::ctx::usable(v, a.overwrite) && !ids.contains(&v.id)).collect();
         let k2 = crate::fit::show(ctx, &order2, need, a.overwrite, "copy 2")?;
-        at_risk.extend(order2[..k2.min(order2.len())].iter().cloned());
+        let (now2, later2) = order2.split_at(k2.min(order2.len()));
+        now.extend_from_slice(now2);
+        later.extend_from_slice(later2);
     }
-    if a.overwrite {
-        confirm_overwrite(ctx, &at_risk, a.yes || a.dry_run)?;
-    }
+    let overwrite = if a.overwrite { confirm_overwrite(ctx, &now, &later, a.yes || a.dry_run)? } else { tape::Overwrite::default() };
     if a.dry_run {
         return Ok(());
     }
-    let (d, mut drive) = tape::load_rw(ctx, &first, a.drive.as_deref())?;
+    let (first, d, mut drive) = tape::load_first(ctx, first, &mut queue, a.drive.as_deref(), &overwrite)?;
     let pool = a.pool.clone().or_else(|| set.iter().find_map(|v| v.pool.clone()));
-    let first_vol = tape::ready_for_append(ctx, &d, &mut *drive, &first, pool.clone(), a.overwrite)?;
+    let first_vol = tape::ready_for_append(ctx, &d, &mut *drive, &first, pool.clone(), &overwrite)?;
     let media_gen = first_vol.generation.clone().unwrap_or_default();
     // The drive's spec-sheet range; 90% of its rated rate is the planning estimate.
     // With several drives each gets a share of what the source delivers.
@@ -685,16 +702,11 @@ pub fn backup(ctx: &Ctx, a: BackupArgs) -> Result<()> {
     }
     let mut more: Vec<ExtraLane> = Vec::new();
     while 1 + more.len() < a.drives {
-        let pick = queue.iter().position(|bc| tape::free_writer(ctx, bc).ok().flatten().is_some());
-        let Some(i) = pick else {
+        let Some((d2, drive2, v2)) = tape::load_next(ctx, &mut queue, None, pool.clone(), &overwrite)? else {
             bail!("only {} drive(s) can take part: no further free drive can write a cartridge of the set", 1 + more.len());
         };
-        let bc = queue.remove(i).expect("position is valid");
-        let dr = tape::free_writer(ctx, &bc)?.expect("checked");
-        let (d2, mut drive2) = tape::load_rw(ctx, &bc, Some(&dr.name))?;
-        let v2 = tape::ready_for_append(ctx, &d2, &mut *drive2, &bc, pool.clone(), a.overwrite)?;
         let (dec2, _, _) = tape::pacing(ctx, &d2, v2.generation.as_deref().unwrap_or(""), mode, source_rate.map(|r| r / a.drives as f64))?;
-        println!("drive     {} writes {bc} in parallel", d2.name);
+        println!("drive     {} writes {} in parallel", d2.name, v2.barcode);
         more.push((d2, drive2, v2, dec2.pace));
     }
     // Copy 2 at the same time: one drive per copy-1 drive, each on the next cartridge of
@@ -707,18 +719,15 @@ pub fn backup(ctx: &Ctx, a: BackupArgs) -> Result<()> {
         queue2 = set2.iter().filter(|v| crate::ctx::usable(v, a.overwrite) && !set1.contains(&v.id)).map(|v| v.barcode.clone()).collect();
         let pool2 = set2.iter().find_map(|v| v.pool.clone()).or_else(|| pool.clone());
         while copy2.len() < a.drives.max(1) {
-            let Some(i) = queue2.iter().position(|bc| tape::free_writer(ctx, bc).ok().flatten().is_some()) else {
+            let Some((d2, drive2, v2)) = tape::load_next(ctx, &mut queue2, None, pool2.clone(), &overwrite)? else {
                 bail!("copy 2 needs {} more free drive(s) that can write a cartridge of {t2}", a.drives.max(1) - copy2.len());
             };
-            let bc = queue2.remove(i).expect("position is valid");
-            let dr = tape::free_writer(ctx, &bc)?.expect("checked");
-            let (d2, mut drive2) = tape::load_rw(ctx, &bc, Some(&dr.name))?;
-            let v2 = tape::ready_for_append(ctx, &d2, &mut *drive2, &bc, pool2.clone(), a.overwrite)?;
             let (dec2, rates2, _) = tape::pacing(ctx, &d2, v2.generation.as_deref().unwrap_or(""), mode, source_rate.map(|r| r / a.drives.max(1) as f64))?;
             let (e1, e2) = (drive_est, rates2.estimate());
             let (slow, fast) = if e2 < e1 { (&d2.name, &d.name) } else { (&d.name, &d2.name) };
             println!(
-                "copy 2    to {bc} in drive {}; both copies go at the slower drive's pace (about {:.0} MB/s): drive {fast} is matched to drive {slow}",
+                "copy 2    to {} in drive {}; both copies go at the slower drive's pace (about {:.0} MB/s): drive {fast} is matched to drive {slow}",
+                v2.barcode,
                 d2.name,
                 e1.min(e2) / 1e6
             );
@@ -733,10 +742,10 @@ pub fn backup(ctx: &Ctx, a: BackupArgs) -> Result<()> {
     p.copies = opts.copies > 1;
     let mut lane_drives = vec![d.clone()];
     lane_drives.extend(more.iter().map(|m| m.0.clone()));
-    let mut sets = vec![tape::TapeSet { ctx, drives: lane_drives, rest: queue, pool: pool.clone(), mode, source_rate, overwrite: a.overwrite }];
+    let mut sets = vec![tape::TapeSet { ctx, drives: lane_drives, rest: queue, pool: pool.clone(), mode, source_rate, overwrite: overwrite.clone() }];
     if !copy2.is_empty() {
         let drives2 = copy2.iter().map(|m| m.0.clone()).collect();
-        sets.push(tape::TapeSet { ctx, drives: drives2, rest: queue2, pool, mode, source_rate, overwrite: a.overwrite });
+        sets.push(tape::TapeSet { ctx, drives: drives2, rest: queue2, pool, mode, source_rate, overwrite });
     }
     let mut next = CopySets { sets, per_copy: 1 + more.len() };
     let mut starts = vec![backup::LaneStart { drive: &mut *drive, volume: first_vol.clone(), pace: opts.ring.pace }];
@@ -766,7 +775,7 @@ pub fn backup(ctx: &Ctx, a: BackupArgs) -> Result<()> {
         r.parent.map(|p| format!(" after {}", &p.to_string()[..8])).unwrap_or_default()
     );
     if r.level == "full" && a.level != "full" {
-        println!("note      job {} had no full session yet, so this one is full", a.job.as_deref().unwrap_or("?"));
+        println!("note      job {} had no full session to build on, so this one is full", a.job.as_deref().unwrap_or("?"));
     }
     println!("entries   {} files, {} directories, {} other", r.files, r.dirs, r.others);
     if r.level != "full" {
@@ -805,6 +814,12 @@ pub fn backup(ctx: &Ctx, a: BackupArgs) -> Result<()> {
     for c in r.changed.iter().take(10) {
         println!("changed while reading: {c}");
     }
+    for u in r.unread.iter().take(10) {
+        println!("could not read: {}", u.display());
+    }
+    for u in r.unmounted.iter().take(10) {
+        println!("not mounted: {}: it is empty now, but was a mount point when last backed up; what it held stays as archived", u.display());
+    }
     for m in &r.mismatches {
         println!("HASH MISMATCH: {m}");
     }
@@ -818,22 +833,55 @@ pub fn backup(ctx: &Ctx, a: BackupArgs) -> Result<()> {
         if r.status == "complete" {
             let mut ids = compared;
             ids.extend(ctx.cat.session(&r.session_uuid.to_string())?.map(|s| s.id));
-            delete_sources(ctx, &opts.sources, &ids)?;
+            delete_sources(ctx, &opts.sources, &ids, &r.mismatches)?;
         } else {
             println!("deleted   nothing: the session is {} (--delete-source waits for a complete one; --resume completes it)", r.status);
         }
     }
-    Ok(())
+    let mut missing = Vec::new();
+    if r.status != "complete" {
+        missing.push(format!("the session is {}: the tape set ran out of cartridges", r.status));
+    }
+    if !r.unread.is_empty() {
+        let names: Vec<String> = r.unread.iter().take(3).map(|u| u.display().to_string()).collect();
+        missing.push(format!("could not read {}{}", names.join(", "), if r.unread.len() > 3 { format!(" and {} more", r.unread.len() - 3) } else { String::new() }));
+    }
+    if !r.unmounted.is_empty() {
+        let names: Vec<String> = r.unmounted.iter().take(3).map(|u| u.display().to_string()).collect();
+        missing.push(format!("not mounted: {}{}", names.join(", "), if r.unmounted.len() > 3 { format!(" and {} more", r.unmounted.len() - 3) } else { String::new() }));
+    }
+    if !r.lost.is_empty() {
+        missing.push(format!("{} file(s) refer to data another process removed meanwhile", r.lost.len()));
+    }
+    if !r.mismatches.is_empty() {
+        missing.push(format!("{} hash mismatch(es)", r.mismatches.len()));
+    }
+    Incomplete::unless_empty(missing)
 }
 
 /// Delete what `sources` hold that `sessions` (the new session and those it builds on) have
-/// archived unchanged: files and symbolic links whose newest version there is intact and
-/// still matches them (size, modification and change times, inode), then directories left
+/// archived unchanged: files and symbolic links whose newest version there is intact, all of
+/// its data on tape, and still matches them (size, modification and change times, inode);
+/// not those in `mismatches` ("PATH: ..."), whose data is in doubt. Then directories left
 /// empty (not the sources themselves).
-fn delete_sources(ctx: &Ctx, sources: &[PathBuf], sessions: &[i64]) -> Result<()> {
+fn delete_sources(ctx: &Ctx, sources: &[PathBuf], sessions: &[i64], mismatches: &[String]) -> Result<()> {
     use std::os::unix::fs::MetadataExt;
     let (mut files, mut bytes, mut kept, mut failed, mut dirs) = (0u64, 0u64, 0u64, 0u64, 0u64);
     let state = ctx.cat.state_of(sessions)?;
+    // An earlier session may have lost part of its data since, to a cartridge overwritten or
+    // forgotten: some copy still has to hold all of a file.
+    let mut copies = std::collections::BTreeSet::new();
+    for s in sessions {
+        copies.extend(ctx.cat.session_volumes(*s)?.iter().map(|sv| sv.copy));
+    }
+    let stored = |id: i64| -> Result<bool> {
+        for c in &copies {
+            if ctx.cat.placed(id, *c, &[])? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    };
     for src in sources {
         let src = std::fs::canonicalize(src)?;
         let mut dir_list: Vec<PathBuf> = Vec::new();
@@ -844,7 +892,9 @@ fn delete_sources(ctx: &Ctx, sources: &[PathBuf], sessions: &[i64]) -> Result<()
             }
             match o.kind.as_str() {
                 "dir" => {
-                    if p != src {
+                    // Not the empty directory left where a filesystem is not mounted now.
+                    let same = std::fs::symlink_metadata(&p).is_ok_and(|md| md.is_dir() && md.ino() as i64 == o.ino);
+                    if p != src && same {
                         dir_list.push(p);
                     }
                     continue;
@@ -858,7 +908,8 @@ fn delete_sources(ctx: &Ctx, sources: &[PathBuf], sessions: &[i64]) -> Result<()
                 && ltoarc_engine::meta::ctime_ns(&md) == o.ctime_ns
                 && md.ino() as i64 == o.ino
                 && (o.kind != "file" || md.len() as i64 == o.size);
-            if !same {
+            let doubtful = || mismatches.iter().any(|m| m.starts_with(&format!("{}: ", p.display())));
+            if !same || doubtful() || !stored(o.id)? {
                 kept += 1;
                 continue;
             }
@@ -891,20 +942,32 @@ fn delete_sources(ctx: &Ctx, sources: &[PathBuf], sessions: &[i64]) -> Result<()
     Ok(())
 }
 
-/// With --overwrite: what the cartridges that may be rewritten hold (sessions, and those of
-/// them no other copy holds), and the go-ahead for it.
-fn confirm_overwrite(ctx: &Ctx, vols: &[ltoarc_catalog::VolumeRow], yes: bool) -> Result<()> {
-    confirm_loss(ctx, vols, yes, "overwrite")
+/// With --overwrite: what the cartridges that are to be rewritten hold, and those the session
+/// goes on to should they not suffice (`later`), and the go-ahead for all of them.
+fn confirm_overwrite(ctx: &Ctx, now: &[ltoarc_catalog::VolumeRow], later: &[ltoarc_catalog::VolumeRow], yes: bool) -> Result<tape::Overwrite> {
+    let agreed = tape::Overwrite::agreed(ctx, &[now, later].concat())?;
+    confirm_loss(ctx, now, later, yes, "overwrite")?;
+    Ok(agreed)
 }
 
-/// What the cartridges about to be overwritten (`verb` "overwrite") or forgotten ("forget")
-/// hold: their sessions, and how many of those no other copy holds. Asks unless `yes`.
-pub fn confirm_loss(ctx: &Ctx, vols: &[ltoarc_catalog::VolumeRow], yes: bool, verb: &str) -> Result<()> {
-    use std::io::{BufRead, IsTerminal, Write};
-    let ids: std::collections::HashSet<i64> = vols.iter().map(|v| v.id).collect();
+/// What is lost with some cartridges.
+struct Loss {
+    /// A line about each cartridge that holds sessions.
+    lines: Vec<String>,
+    /// How many sessions no other copy holds.
+    sessions: usize,
+    /// Files of other sessions that only refer to data on them, and how many sessions those are.
+    files: i64,
+    of: usize,
+}
+
+/// What is lost once the cartridges `vols` are overwritten or forgotten, those in `gone` with
+/// them.
+fn loss(ctx: &Ctx, vols: &[ltoarc_catalog::VolumeRow], gone: &[&ltoarc_catalog::VolumeRow]) -> Result<Loss> {
+    let ids: std::collections::HashSet<i64> = vols.iter().chain(gone.iter().copied()).map(|v| v.id).collect();
     let sessions = ctx.cat.sessions()?;
     let mut lines = Vec::new();
-    let mut lost = 0;
+    let mut lost = std::collections::HashSet::new();
     for v in vols {
         let parts = ctx.cat.volume_sessions(v.id)?;
         if parts.is_empty() {
@@ -915,16 +978,20 @@ pub fn confirm_loss(ctx: &Ctx, vols: &[ltoarc_catalog::VolumeRow], yes: bool, ve
         sids.dedup();
         let mut only = 0;
         for sid in &sids {
-            // Safe if some copy of it lies wholly on cartridges that stay.
+            // Safe if some copy with all of it lies on cartridges that stay.
             let svs = ctx.cat.session_volumes(*sid)?;
             let mut copies: Vec<i64> = svs.iter().map(|sv| sv.copy).collect();
             copies.dedup();
-            let safe = copies.iter().any(|c| svs.iter().filter(|sv| sv.copy == *c).all(|sv| !ids.contains(&sv.volume_id)));
+            let mut safe = false;
+            for c in copies {
+                let stays = svs.iter().filter(|sv| sv.copy == c).all(|sv| !ids.contains(&sv.volume_id));
+                safe = safe || (stays && ctx.cat.whole_copy(*sid, c)?);
+            }
             if !safe {
                 only += 1;
+                lost.insert(*sid);
             }
         }
-        lost += only;
         let when = |id: &i64| sessions.iter().find(|s| s.id == *id).map(|s| crate::table::when(s.started)).unwrap_or_default();
         lines.push(format!(
             "          {}: {} session(s), {} .. {}; {only} held nowhere else",
@@ -934,19 +1001,45 @@ pub fn confirm_loss(ctx: &Ctx, vols: &[ltoarc_catalog::VolumeRow], yes: bool, ve
             when(&sids[sids.len() - 1])
         ));
     }
-    if lines.is_empty() {
+    let refer = ctx.cat.referring_files(&ids.into_iter().collect::<Vec<_>>())?;
+    Ok(Loss { lines, sessions: lost.len(), files: refer.iter().map(|r| r.1).sum(), of: refer.len() })
+}
+
+/// What the cartridges about to be overwritten (`verb` "overwrite") or forgotten ("forget")
+/// hold, and what no other copy has of that: their sessions, and files of other sessions that
+/// refer to data on them. The same for those that may follow (`later`). Asks unless `yes`.
+pub fn confirm_loss(ctx: &Ctx, vols: &[ltoarc_catalog::VolumeRow], later: &[ltoarc_catalog::VolumeRow], yes: bool, verb: &str) -> Result<()> {
+    use std::io::{BufRead, IsTerminal, Write};
+    let first = loss(ctx, vols, &[])?;
+    let then = if later.is_empty() { None } else { Some(loss(ctx, later, &vols.iter().collect::<Vec<_>>())?) }.filter(|t| !t.lines.is_empty());
+    if first.lines.is_empty() && then.is_none() {
         return Ok(());
     }
-    if verb == "overwrite" {
-        println!("overwrite these cartridges are rewritten from the start:");
-    } else {
-        println!("{verb:<9} these cartridges leave the catalog with what they hold:");
+    let warn = |l: &Loss, when: &str| {
+        if l.sessions > 0 {
+            println!("WARNING   {} session(s) would be lost{when}: no other copy holds them", l.sessions);
+        }
+        if l.files > 0 {
+            println!("WARNING   {} file(s) of {} other session(s) would lose their data{when}: they refer to what is on these cartridges", l.files, l.of);
+        }
+    };
+    if !first.lines.is_empty() {
+        if verb == "overwrite" {
+            println!("overwrite these cartridges are rewritten from the start:");
+        } else {
+            println!("{verb:<9} these cartridges leave the catalog with what they hold:");
+        }
+        for l in &first.lines {
+            println!("{l}");
+        }
+        warn(&first, "");
     }
-    for l in &lines {
-        println!("{l}");
-    }
-    if lost > 0 {
-        println!("WARNING   {lost} session(s) would be lost: no other copy holds them");
+    if let Some(t) = &then {
+        println!("overwrite these too, if the session needs more room than planned:");
+        for l in &t.lines {
+            println!("{l}");
+        }
+        warn(t, " then");
     }
     if yes {
         return Ok(());
@@ -983,7 +1076,7 @@ fn writer_line(w: &ltoarc_engine::ringbuf::WriterStats, secs: f64) -> String {
 /// The spool for a backup: `dir` (made if missing), `size` of it or half its free space.
 pub fn spool_config(dir: Option<&PathBuf>, size: Option<&String>) -> Result<Option<ltoarc_engine::spool::SpoolConfig>> {
     let Some(dir) = dir else { return Ok(None) };
-    std::fs::create_dir_all(dir).with_context(|| format!("spool folder {}", dir.display()))?;
+    ltoarc_catalog::private::dir(dir).with_context(|| format!("spool folder {}", dir.display()))?;
     let size = match size {
         Some(s) => parse_size(s)?,
         None => free_space(dir)? / 2,
@@ -1171,6 +1264,9 @@ pub fn restore(ctx: &Ctx, a: RestoreArgs) -> Result<()> {
         keys: ctx.keys.clone(),
         read_buffer: a.buffer.as_deref().map(parse_size).transpose()?,
     };
+    if let Some(d) = &a.drive {
+        ctx.drive(d)?;
+    }
     let plan = restore::plan(&ctx.cat, &a.paths, &opts)?;
     let barcodes = plan.barcodes();
     println!("{} entries, {} of data, from {}", plan.items.len(), human(plan.bytes), if barcodes.is_empty() { "no cartridge".into() } else { barcodes.join(", ") });
@@ -1178,35 +1274,84 @@ pub fn restore(ctx: &Ctx, a: RestoreArgs) -> Result<()> {
         let v = ctx.volume(b)?;
         println!("  {b}: {} chunk(s); {}", plan.volumes[b].len(), ctx.location(&v)?);
     }
+    // Which files come from an older version than their newest, before anything is read.
+    for w in &plan.warnings {
+        crate::note!("warning: {w}");
+    }
     if a.dry_run {
+        let problems = plan.problems();
+        for e in &problems {
+            crate::note!("ERROR: {e}");
+        }
+        if !problems.is_empty() {
+            bail!("{} file(s) cannot be restored", problems.len());
+        }
         return Ok(());
     }
+    let told = plan.warnings.len();
     let mut r = Restorer::new(plan, opts)?;
     // One drive works through the cartridges, swapping them in place within a library.
     let mut current: Option<(ltoarc_catalog::DriveRow, Box<dyn ltoarc_device::TapeDrive>, String)> = None;
-    for b in &barcodes {
-        let (d, mut drive) = match current.take() {
-            Some((d, mut drive, held))
-                if ctx.volume(b)?.library_id == d.library_id
-                    && crate::ctx::access(&d, &ctx.volume(b)?) != ltoarc_device::Access::None
-                    && ctx.drive_holding(b)?.is_none() =>
-            {
-                tape::exchange(ctx, &d, &mut *drive, &held, b)?;
-                (d, drive)
-            }
-            other => {
-                // Another drive takes this cartridge: the previous one is free for others.
-                if let Some((d, _, _)) = &other {
-                    ctx.leases.release(d);
+    let mut todo = barcodes;
+    while !todo.is_empty() {
+        for b in &todo {
+            let loaded = (|| {
+                let (d, drive) = match current.take() {
+                    Some((d, mut drive, held))
+                        if ctx.volume(b)?.library_id == d.library_id
+                            && crate::ctx::access(&d, &ctx.volume(b)?) != ltoarc_device::Access::None
+                            && ctx.drive_holding(b)?.is_none() =>
+                    {
+                        match tape::exchange(ctx, &d, &mut *drive, &held, b) {
+                            Ok(()) => (d, drive),
+                            Err(e) => {
+                                ctx.leases.release(&d);
+                                drop(drive);
+                                if !e.is::<tape::Taken>() {
+                                    return Err(e);
+                                }
+                                // Another process loaded it meanwhile: wait until it is done.
+                                crate::note!("{e}");
+                                tape::load(ctx, b, a.drive.as_deref())?
+                            }
+                        }
+                    }
+                    other => {
+                        // Another drive takes this cartridge: the previous one is free for others.
+                        if let Some((d, _, _)) = &other {
+                            ctx.leases.release(d);
+                        }
+                        drop(other);
+                        tape::load(ctx, b, a.drive.as_deref())?
+                    }
+                };
+                let pace = read_pace(ctx, &d, &ctx.volume(b)?, a.no_pace)?;
+                Ok((d, drive, pace))
+            })();
+            // A cartridge that is not to be had, or not to be read, costs what no other copy
+            // has; the rest is restored all the same.
+            let (d, mut drive, pace) = match loaded {
+                Ok(l) => l,
+                Err(e) => {
+                    crate::note!("warning: {b} is left out: {e:#}");
+                    r.skip_volume(b, &format!("{e:#}"));
+                    continue;
                 }
-                drop(other);
-                tape::load(ctx, b, a.drive.as_deref())?
+            };
+            crate::note!("reading {b} in drive {} ...", d.name);
+            r.set_pace(pace);
+            if let Err(e) = r.volume(b, &mut *drive) {
+                crate::note!("warning: {b}: {e:#}");
             }
-        };
-        crate::note!("reading {b} in drive {} ...", d.name);
-        r.set_pace(read_pace(ctx, &d, &ctx.volume(b)?, a.no_pace)?);
-        r.volume(b, &mut *drive).with_context(|| format!("restoring from {b}"))?;
-        current = Some((d, drive, b.clone()));
+            current = Some((d, drive, b.clone()));
+            if r.stopped() {
+                break;
+            }
+        }
+        todo = r.other_copies(&ctx.cat)?;
+        if !todo.is_empty() {
+            crate::note!("some of it could not be read; trying other copies on {}", todo.join(", "));
+        }
     }
     let rep = r.finish()?;
     println!(
@@ -1222,8 +1367,11 @@ pub fn restore(ctx: &Ctx, a: RestoreArgs) -> Result<()> {
     for l in rep.read.pace_lines() {
         println!("          {l}");
     }
-    for w in rep.warnings.iter().take(20) {
+    for w in rep.warnings.iter().skip(told).take(20) {
         crate::note!("warning: {w}");
+    }
+    if rep.warnings.len() > told + 20 {
+        crate::note!("warning: ... and {} more", rep.warnings.len() - told - 20);
     }
     for e in &rep.errors {
         crate::note!("ERROR: {e}");
@@ -1246,8 +1394,9 @@ pub fn read_pace(ctx: &Ctx, d: &ltoarc_catalog::DriveRow, v: &ltoarc_catalog::Vo
 }
 
 pub fn verify(ctx: &Ctx, barcode: &str, drive: Option<&str>, no_pace: bool) -> Result<()> {
-    let v = ctx.volume(barcode)?;
     let (d, mut dr) = tape::load(ctx, barcode, drive)?;
+    // (Only now: another process may have written to it while this one waited for the drive.)
+    let v = ctx.volume(barcode)?;
     crate::note!("verifying {barcode} in drive {} ...", d.name);
     // What the session streams hold on the cartridge, for the percentage.
     let block = v.block_size.unwrap_or(1 << 20).max(1) as u64;
@@ -1312,8 +1461,8 @@ fn verify_stats(r: &verify::Report, drive: &str, secs: f64) -> serde_json::Value
 }
 
 pub fn scan(ctx: &Ctx, barcode: &str, replace: bool, drive: Option<&str>) -> Result<()> {
-    let v = ctx.volume(barcode)?;
     let (d, mut dr) = tape::load(ctx, barcode, drive)?;
+    let v = ctx.volume(barcode)?;
     crate::note!("scanning {barcode} in drive {} ...", d.name);
     let r = scan::scan_volume(&ctx.cat, &mut *dr, &v, replace, &ctx.keys)?;
     println!(
@@ -1327,10 +1476,13 @@ pub fn scan(ctx: &Ctx, barcode: &str, replace: bool, drive: Option<&str>) -> Res
         if r.bootstrap { "bootstrap file, " } else { "" },
         r.foreign_files
     );
+    for n in &r.notes {
+        crate::note!("note: {n}");
+    }
     for e in &r.errors {
         crate::note!("ERROR: {e}");
     }
-    Ok(())
+    Incomplete::unless_empty(if r.errors.is_empty() { Vec::new() } else { vec![format!("{} error(s) on {barcode}: what they name is damaged, or missing from the catalog", r.errors.len())] })
 }
 
 pub struct CalibrateArgs {
@@ -1371,6 +1523,7 @@ pub fn calibrate(ctx: &Ctx, a: &CalibrateArgs) -> Result<()> {
             return Ok(());
         }
         let (d, mut dr) = tape::load_rw(ctx, bc, a.drive.as_deref())?;
+        let v = ctx.volume(bc)?;
         crate::note!("calibrating drive {} with {bc} ...", d.name);
         let st = if a.via_st {
             Some(d.st_path.clone().ok_or_else(|| anyhow!("drive {} has no st device", d.name))?)
@@ -1552,7 +1705,8 @@ pub struct CopyArgs {
     /// Cartridges for the new copy (barcodes, lists or ranges; any generation, any library).
     #[arg(long)]
     pub to: String,
-    /// Only these sessions (id or UUID prefix; repeatable). Default: every session on --from.
+    /// Only these sessions (id or UUID prefix; repeatable). Default: every session on --from that
+    /// has not expired and has no whole copy on --to yet.
     #[arg(long = "session")]
     pub sessions: Vec<String>,
     /// Drive to read the source cartridges in.
@@ -1581,6 +1735,51 @@ pub struct CopyArgs {
     pub keep_loaded: bool,
 }
 
+/// Sessions that `copy` passes over unless they are named: a copy made regularly takes only
+/// what is new.
+#[derive(Default)]
+struct PassedOver {
+    expired: usize,
+    copied: usize,
+}
+
+impl PassedOver {
+    /// Whether session `s` is passed over: it has expired, or a whole copy of it lies on the
+    /// destination cartridges `to` (with --overwrite that copy may go, so it does not count).
+    fn takes(&mut self, ctx: &Ctx, s: &ltoarc_catalog::SessionRow, to: &[i64], overwrite: bool) -> Result<bool> {
+        if s.expired_at.is_some() {
+            self.expired += 1;
+            return Ok(true);
+        }
+        if overwrite {
+            return Ok(false);
+        }
+        let svs = ctx.cat.session_volumes(s.id)?;
+        let mut copies: Vec<i64> = svs.iter().map(|sv| sv.copy).collect();
+        copies.dedup();
+        for c in copies {
+            if svs.iter().filter(|sv| sv.copy == c).all(|sv| to.contains(&sv.volume_id)) && ctx.cat.all_parts(s.id, c)? && ctx.cat.whole_copy(s.id, c)? {
+                self.copied += 1;
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    fn say(&self, to: &str) {
+        if self.copied > 0 {
+            println!("skipped   {} session(s) with a whole copy on {to} already (--session copies one again)", self.copied);
+        }
+        if self.expired > 0 {
+            println!("skipped   {} expired session(s) (--session copies one all the same)", self.expired);
+        }
+    }
+
+    fn any(&self) -> bool {
+        self.copied + self.expired > 0
+    }
+}
+
 /// `ltoarc copy --from-source`: another copy of sessions from the files on disk.
 fn copy_from_source(ctx: &Ctx, a: &CopyArgs) -> Result<()> {
     use std::collections::VecDeque;
@@ -1588,45 +1787,49 @@ fn copy_from_source(ctx: &Ctx, a: &CopyArgs) -> Result<()> {
     for key in &a.sessions {
         sessions.push(ctx.cat.session(key)?.ok_or_else(|| anyhow!("no session {key}"))?);
     }
+    let to = tape::tape_set(ctx, &a.to)?;
+    let to_ids: Vec<i64> = to.iter().map(|v| v.id).collect();
+    let mut passed = PassedOver::default();
     if let Some(f) = &a.from {
         let ids: Vec<i64> = tape::tape_set(ctx, f)?.iter().map(|v| v.id).collect();
         for s in ctx.cat.sessions()? {
-            if !sessions.iter().any(|x| x.id == s.id) && ctx.cat.session_volumes(s.id)?.iter().any(|sv| ids.contains(&sv.volume_id)) {
+            if !sessions.iter().any(|x| x.id == s.id)
+                && ctx.cat.session_volumes(s.id)?.iter().any(|sv| ids.contains(&sv.volume_id))
+                && !passed.takes(ctx, &s, &to_ids, a.overwrite)?
+            {
                 sessions.push(s);
             }
         }
     }
+    passed.say(&a.to);
     if sessions.is_empty() {
+        if passed.any() {
+            println!("nothing to copy");
+            return Ok(());
+        }
         bail!("name the sessions to copy with --session (or --from CARTRIDGES)");
     }
-    let to = tape::tape_set(ctx, &a.to)?;
     let mut queue: VecDeque<String> = to.iter().filter(|v| crate::ctx::usable(v, a.overwrite)).map(|v| v.barcode.clone()).collect();
     let need: u64 = sessions.iter().map(|s| s.stored_bytes as u64).sum();
     let order: Vec<ltoarc_catalog::VolumeRow> = queue.iter().map(|b| ctx.volume(b)).collect::<Result<_>>()?;
     let k = crate::fit::show(ctx, &order, Some(need), a.overwrite, "tapes")?;
-    if a.overwrite {
-        confirm_overwrite(ctx, &order[..k.min(order.len())], a.yes || a.dry_run)?;
-    }
+    let (now, later) = order.split_at(k.min(order.len()));
+    let overwrite = if a.overwrite { confirm_overwrite(ctx, now, later, a.yes || a.dry_run)? } else { tape::Overwrite::default() };
     if a.dry_run {
         return Ok(());
     }
-    let pos = queue
-        .iter()
-        .position(|bc| tape::free_writer(ctx, bc).ok().flatten().is_some())
-        .ok_or_else(|| anyhow!("no free drive can write a cartridge of {}", a.to))?;
-    let bc = queue.remove(pos).expect("position is valid");
-    let dd = tape::free_writer(ctx, &bc)?.expect("checked");
-    let (dd, mut ddrive) = tape::load_rw(ctx, &bc, Some(&dd.name))?;
     let pool = a.pool.clone().or_else(|| to.iter().find_map(|v| v.pool.clone()));
-    let mut dvol = tape::ready_for_append(ctx, &dd, &mut *ddrive, &bc, pool.clone(), a.overwrite)?;
+    let (dd, mut ddrive, mut dvol) =
+        tape::load_next(ctx, &mut queue, None, pool.clone(), &overwrite)?.ok_or_else(|| anyhow!("no free drive can write a cartridge of {}", a.to))?;
     let mut ring = ltoarc_engine::ringbuf::Config::default_for_host();
     if let Some(b) = &a.buffer {
         ring = ltoarc_engine::ringbuf::Config::new(parse_size(b)?.max(4 << 20));
     }
     let fo = backup::from_source::FromSourceOptions { ring, keys: ctx.keys.clone(), zstd_level: None };
-    let mut set = tape::TapeSet { ctx, drives: vec![dd.clone()], rest: queue, pool, mode: ltoarc_engine::plan::PaceMode::Bursts, source_rate: None, overwrite: a.overwrite };
+    let mut set = tape::TapeSet { ctx, drives: vec![dd.clone()], rest: queue, pool, mode: ltoarc_engine::plan::PaceMode::Bursts, source_rate: None, overwrite };
     let mut cur_drive = dd;
     let mut failed = 0;
+    let mut left = sessions.len();
     for s in sessions {
         let to_copy = ctx.cat.session_volumes(s.id)?.iter().map(|sv| sv.copy).max().unwrap_or(0) + 1;
         let generation = dvol.generation.clone().unwrap_or_default();
@@ -1665,6 +1868,11 @@ fn copy_from_source(ctx: &Ctx, a: &CopyArgs) -> Result<()> {
             cur_drive = set.drives[0].clone();
             ddrive = ctx.open_drive(&cur_drive)?;
         }
+        // (Nothing is loaded, let alone overwritten, for no more sessions.)
+        left -= 1;
+        if left == 0 {
+            break;
+        }
         let last = ctx.volume(tapes.last().copied().unwrap_or(&dvol.barcode))?;
         dvol = if last.state == "full" {
             let n = ltoarc_engine::backup::NextVolume::next(&mut set, 0, &mut *ddrive, &last)?;
@@ -1681,29 +1889,87 @@ fn copy_from_source(ctx: &Ctx, a: &CopyArgs) -> Result<()> {
         println!("{failed} file(s) changed since their session and are not in the new copy; their other copies still hold them");
     }
     println!("check the new copy with `ltoarc verify` on each destination cartridge");
-    Ok(())
+    Incomplete::unless_empty(if failed == 0 { Vec::new() } else { vec![format!("{failed} file(s) left out of the new copy")] })
 }
 
 /// The source cartridges, one after another in one drive.
 struct CopySource<'c> {
     ctx: &'c Ctx,
+    /// The drive asked for, if one was.
+    named: Option<String>,
     drive_row: ltoarc_catalog::DriveRow,
-    drive: Box<dyn ltoarc_device::TapeDrive>,
+    /// None while waiting for another one.
+    drive: Option<Box<dyn ltoarc_device::TapeDrive>>,
     holding: String,
 }
 
 impl backup::copy::SourceVolumes for CopySource<'_> {
     fn load(&mut self, volume: &ltoarc_catalog::VolumeRow) -> Result<&mut dyn ltoarc_device::TapeDrive> {
-        if volume.barcode != self.holding {
-            if crate::ctx::access(&self.drive_row, volume) == ltoarc_device::Access::None || volume.library_id != self.drive_row.library_id {
-                bail!("{} cannot be read in drive {} (generation or library)", volume.barcode, self.drive_row.name);
+        if volume.barcode != self.holding || self.drive.is_none() {
+            let v = self.ctx.volume(&volume.barcode)?;
+            let here = v.library_id == self.drive_row.library_id
+                && crate::ctx::access(&self.drive_row, &v) != ltoarc_device::Access::None
+                && self.ctx.in_drive(&v)?.is_none_or(|d| d.id == self.drive_row.id);
+            if let (Some(drive), true) = (&mut self.drive, here) {
+                crate::note!("reading {} in drive {} next", v.barcode, self.drive_row.name);
+                match tape::exchange(self.ctx, &self.drive_row, &mut **drive, &self.holding, &v.barcode) {
+                    // Another process loaded it meanwhile.
+                    Err(e) if e.is::<tape::Taken>() => crate::note!("{e}"),
+                    r => {
+                        r?;
+                        self.holding = v.barcode;
+                        return Ok(self.drive.as_deref_mut().expect("just used"));
+                    }
+                }
             }
-            crate::note!("reading {} in drive {} next", volume.barcode, self.drive_row.name);
-            tape::exchange(self.ctx, &self.drive_row, &mut *self.drive, &self.holding, &volume.barcode)?;
-            self.holding = volume.barcode.clone();
+            if let Some(drive) = &mut self.drive {
+                tape::put_away(self.ctx, &self.drive_row, &mut **drive, &self.holding)?;
+            }
+            // Another drive has it, or has to read it: this one is free for others while this
+            // process waits, or two could wait for each other's.
+            self.drive = None;
+            self.ctx.leases.release(&self.drive_row);
+            let (d, drive) = tape::load_beside(self.ctx, &v.barcode, self.named.as_deref())?;
+            crate::note!("reading {} in drive {}", v.barcode, d.name);
+            (self.drive_row, self.drive, self.holding) = (d, Some(drive), v.barcode);
         }
-        Ok(&mut *self.drive)
+        Ok(self.drive.as_deref_mut().expect("loaded above"))
     }
+}
+
+/// A copy to read and what is wrong with it, if anything; or why there is none to read.
+type SourceCopy = std::result::Result<(i64, Option<String>), String>;
+
+/// Which copy of a session to copy, from the cartridges `from`: one that holds everything
+/// before one that does not, one with all its cartridges among `from` before one with others
+/// too, then the lowest. None: they hold no copy of it. The text says what is wrong with it;
+/// an error, that it cannot be copied.
+fn source_copy(ctx: &Ctx, s: &ltoarc_catalog::SessionRow, from: &[i64]) -> Result<Option<SourceCopy>> {
+    let svs = ctx.cat.session_volumes(s.id)?;
+    let mut copies: Vec<i64> = svs.iter().map(|sv| sv.copy).collect();
+    copies.dedup();
+    let mut best: Option<(bool, bool, bool, i64)> = None;
+    for &c in &copies {
+        let parts: Vec<i64> = svs.iter().filter(|sv| sv.copy == c).map(|sv| sv.volume_id).collect();
+        if !parts.iter().any(|v| from.contains(v)) {
+            continue;
+        }
+        // (A session's only copy holds whatever is left of it.)
+        let part = copies.len() > 1 && !ctx.cat.whole_copy(s.id, c)?;
+        let gap = !ctx.cat.all_parts(s.id, c)?;
+        let elsewhere = !parts.iter().all(|v| from.contains(v));
+        let rank = (part, gap, elsewhere, c);
+        if best.is_none_or(|b| rank < b) {
+            best = Some(rank);
+        }
+    }
+    let Some((part, gap, _, c)) = best else { return Ok(None) };
+    let id = &s.uuid[..8];
+    Ok(Some(match (part, gap) {
+        (true, true) => Err(format!("copy {c} of session {id} lacks a cartridge that was overwritten or forgotten; another copy has all of it")),
+        (true, false) => Ok((c, Some(format!("copy {c} of session {id} does not hold all of it, and neither will the new one; another copy does")))),
+        _ => Ok((c, None)),
+    }))
 }
 
 pub fn copy(ctx: &Ctx, a: CopyArgs) -> Result<()> {
@@ -1715,20 +1981,61 @@ pub fn copy(ctx: &Ctx, a: CopyArgs) -> Result<()> {
     let from = tape::tape_set(ctx, &from_spec)?;
     let to = tape::tape_set(ctx, &a.to)?;
     let from_ids: Vec<i64> = from.iter().map(|v| v.id).collect();
+    let to_ids: Vec<i64> = to.iter().map(|v| v.id).collect();
     let wanted: Vec<i64> = a.sessions.iter().map(|s| ctx.cat.session(s)?.map(|s| s.id).ok_or_else(|| anyhow!("no session {s}"))).collect::<Result<_>>()?;
     // Sessions with a copy on the source cartridges: session -> (that copy, the new copy).
     let mut plan: BTreeMap<i64, (i64, i64, ltoarc_catalog::SessionRow)> = BTreeMap::new();
+    let mut passed = PassedOver::default();
+    let mut refused = Vec::new();
+    // The cartridges read, which are not written to: those of a copy may not all be in --from.
+    let mut read: Vec<i64> = from_ids.clone();
     for s in ctx.cat.sessions()? {
         if !wanted.is_empty() && !wanted.contains(&s.id) {
             continue;
         }
         let svs = ctx.cat.session_volumes(s.id)?;
-        let Some(from_copy) = svs.iter().filter(|sv| from_ids.contains(&sv.volume_id)).map(|sv| sv.copy).min() else { continue };
+        if !svs.iter().any(|sv| from_ids.contains(&sv.volume_id)) || (wanted.is_empty() && passed.takes(ctx, &s, &to_ids, a.overwrite)?) {
+            continue;
+        }
+        let from_copy = match source_copy(ctx, &s, &from_ids)? {
+            None => continue,
+            Some(Err(why)) => {
+                crate::note!("warning: {why}: not copied");
+                refused.push((s.id, why));
+                continue;
+            }
+            Some(Ok((c, note))) => {
+                if let Some(n) = note {
+                    crate::note!("warning: {n}");
+                }
+                c
+            }
+        };
+        read.extend(svs.iter().filter(|sv| sv.copy == from_copy).map(|sv| sv.volume_id));
         let next_copy = svs.iter().map(|sv| sv.copy).max().unwrap_or(0) + 1;
         plan.insert(s.id, (from_copy, next_copy, s));
     }
+    passed.say(&a.to);
     if plan.is_empty() {
+        if let Some((_, why)) = refused.first() {
+            bail!("{why}");
+        }
+        if passed.any() {
+            println!("nothing to copy");
+            return Ok(());
+        }
         bail!("no session to copy on {from_spec}");
+    }
+    let mut missing: Vec<String> = refused.iter().map(|(_, why)| why.clone()).collect();
+    let absent: Vec<&str> = a
+        .sessions
+        .iter()
+        .zip(&wanted)
+        .filter(|(_, id)| !plan.contains_key(id) && !refused.iter().any(|r| r.0 == **id))
+        .map(|(s, _)| s.as_str())
+        .collect();
+    if !absent.is_empty() {
+        missing.push(format!("session(s) {} not on {from_spec}", absent.join(", ")));
     }
     // Source drive: holding the first source cartridge needed.
     let (first_sid, first_copy) = plan.iter().next().map(|(k, v)| (*k, v.0)).expect("plan is not empty");
@@ -1743,28 +2050,21 @@ pub fn copy(ctx: &Ctx, a: CopyArgs) -> Result<()> {
     // Destination: the cartridges of --to, in order; first which of them the copy would take.
     let mut queue: VecDeque<String> = to
         .iter()
-        .filter(|v| crate::ctx::usable(v, a.overwrite) && !from_ids.contains(&v.id))
+        .filter(|v| crate::ctx::usable(v, a.overwrite) && !read.contains(&v.id))
         .map(|v| v.barcode.clone())
         .collect();
     let need: u64 = plan.values().map(|(_, _, s)| s.stored_bytes as u64).sum();
     let order: Vec<ltoarc_catalog::VolumeRow> = queue.iter().map(|b| ctx.volume(b)).collect::<Result<_>>()?;
     let k = crate::fit::show(ctx, &order, Some(need), a.overwrite, "tapes")?;
-    if a.overwrite {
-        confirm_overwrite(ctx, &order[..k.min(order.len())], a.yes || a.dry_run)?;
-    }
+    let (now, later) = order.split_at(k.min(order.len()));
+    let overwrite = if a.overwrite { confirm_overwrite(ctx, now, later, a.yes || a.dry_run)? } else { tape::Overwrite::default() };
     if a.dry_run {
         return Ok(());
     }
     let (sd, sdrive) = tape::load(ctx, &first_src.barcode, a.source_drive.as_deref())?;
-    let pos = queue
-        .iter()
-        .position(|bc| tape::free_writer(ctx, bc).ok().flatten().is_some_and(|d| d.id != sd.id))
-        .ok_or_else(|| anyhow!("no free drive besides {} can write a cartridge of {}", sd.name, a.to))?;
-    let bc = queue.remove(pos).expect("position is valid");
-    let dd = tape::free_writer(ctx, &bc)?.expect("checked");
-    let (dd, mut ddrive) = tape::load_rw(ctx, &bc, Some(&dd.name))?;
     let pool = a.pool.clone().or_else(|| to.iter().find_map(|v| v.pool.clone()));
-    let mut dvol = tape::ready_for_append(ctx, &dd, &mut *ddrive, &bc, pool.clone(), a.overwrite)?;
+    let (dd, mut ddrive, mut dvol) = tape::load_next(ctx, &mut queue, Some(sd.id), pool.clone(), &overwrite)?
+        .ok_or_else(|| anyhow!("no free drive besides {} can write a cartridge of {}", sd.name, a.to))?;
     // Speed matching: the faster drive runs at the slower one's pace, within its own
     // speed-matching range, so neither stops; the buffers only absorb variation.
     let src_gen = first_src.generation.clone().unwrap_or_default();
@@ -1809,7 +2109,7 @@ pub fn copy(ctx: &Ctx, a: CopyArgs) -> Result<()> {
         source_pace: (!a.no_pace).then(|| src_rates.pace()),
         match_rate: Some(matched),
     };
-    let mut source = CopySource { ctx, drive_row: sd.clone(), drive: sdrive, holding: first_src.barcode.clone() };
+    let mut source = CopySource { ctx, named: a.source_drive.clone(), drive_row: sd.clone(), drive: Some(sdrive), holding: first_src.barcode.clone() };
     let mut set = tape::TapeSet {
         ctx,
         drives: vec![dd.clone()],
@@ -1817,10 +2117,12 @@ pub fn copy(ctx: &Ctx, a: CopyArgs) -> Result<()> {
         pool,
         mode: ltoarc_engine::plan::PaceMode::Bursts,
         source_rate: src_rate,
-        overwrite: a.overwrite,
+        overwrite,
     };
     println!("copying {} session(s) from drive {} to drive {}", plan.len(), sd.name, dd.name);
     let mut cur_drive = dd;
+    let mut failed = 0;
+    let mut left = plan.len();
     for (sid, (from_copy, to_copy, s)) in plan {
         let generation = dvol.generation.clone().unwrap_or_default();
         let (decision, _, _) = tape::pacing(ctx, &cur_drive, &generation, ltoarc_engine::plan::PaceMode::Bursts, src_rate)?;
@@ -1850,7 +2152,7 @@ pub fn copy(ctx: &Ctx, a: CopyArgs) -> Result<()> {
             c.bytes as f64 / secs / 1e6,
             c.verified
         );
-        println!("source    {}: {}", sd.name, c.read.describe());
+        println!("source    {}: {}", source.drive_row.name, c.read.describe());
         for l in c.read.pace_lines() {
             println!("          {l}");
         }
@@ -1858,6 +2160,7 @@ pub fn copy(ctx: &Ctx, a: CopyArgs) -> Result<()> {
         for e in c.errors.iter().take(10) {
             crate::note!("ERROR: {e}");
         }
+        failed += c.errors.len();
         for w in &c.warnings {
             crate::note!("warning: {w}");
         }
@@ -1867,6 +2170,11 @@ pub fn copy(ctx: &Ctx, a: CopyArgs) -> Result<()> {
         if set.drives[0].id != cur_drive.id {
             cur_drive = set.drives[0].clone();
             ddrive = ctx.open_drive(&cur_drive)?;
+        }
+        // (Nothing is loaded, let alone overwritten, for no more sessions.)
+        left -= 1;
+        if left == 0 {
+            break;
         }
         let last = ctx.volume(tapes.last().copied().unwrap_or(&dvol.barcode))?;
         dvol = if last.state == "full" {
@@ -1881,7 +2189,10 @@ pub fn copy(ctx: &Ctx, a: CopyArgs) -> Result<()> {
         };
     }
     println!("check the new copy with `ltoarc verify` on each destination cartridge");
-    Ok(())
+    if failed > 0 {
+        missing.push(format!("{failed} record(s) of {from_spec} failed their check and are as damaged in the new copy"));
+    }
+    Incomplete::unless_empty(missing)
 }
 
 #[derive(Args)]
@@ -1889,7 +2200,8 @@ pub struct ExpireArgs {
     /// The job whose sessions to expire.
     #[arg(long)]
     pub job: String,
-    /// Keep this many of the newest chains (a full session with those built on it).
+    /// Keep this many of the newest chains (a full session with those built on it). Chains
+    /// without a complete session do not count.
     #[arg(long)]
     pub keep_fulls: Option<usize>,
     /// Keep chains with a session newer than this (e.g. 90d, 12h).
@@ -1961,6 +2273,8 @@ pub struct PruneArgs {
 }
 
 pub fn prune(ctx: &Ctx, a: PruneArgs) -> Result<()> {
+    use ltoarc_engine::meta::{ctime_ns, mtime_ns};
+    use std::os::unix::fs::MetadataExt;
     let sessions = ctx.cat.job_sessions(&a.job)?;
     if sessions.is_empty() {
         bail!("job {} has no sessions", a.job);
@@ -1969,7 +2283,7 @@ pub fn prune(ctx: &Ctx, a: PruneArgs) -> Result<()> {
         bail!("prune is for append-only jobs; job {} has {} sessions", a.job, sessions.iter().find(|s| s.level != "append").map_or("", |s| s.level.as_str()));
     }
     let ids: Vec<i64> = sessions.iter().map(|s| s.id).collect();
-    let (mut n, mut bytes, mut short) = (0u64, 0u64, 0u64);
+    let (mut n, mut bytes, mut short, mut changed, mut to_compare) = (0u64, 0u64, 0u64, 0u64, 0u64);
     for (path, o) in ctx.cat.state_of(&ids)? {
         if o.kind != "file" || o.status != "ok" || o.size == 0 {
             continue;
@@ -1977,29 +2291,52 @@ pub fn prune(ctx: &Ctx, a: PruneArgs) -> Result<()> {
         let p = std::path::Path::new(std::ffi::OsStr::from_bytes(&path));
         // Only what is on disk exactly as archived.
         let Ok(md) = std::fs::symlink_metadata(p) else { continue };
-        if !md.is_file() || md.len() as i64 != o.size || ltoarc_engine::meta::mtime_ns(&md) != o.mtime_ns {
+        if !md.is_file() || md.len() as i64 != o.size || mtime_ns(&md) != o.mtime_ns {
+            changed += 1;
             continue;
         }
         if ctx.cat.verified_copies(o.id)?.len() < a.copies {
             short += 1;
             continue;
         }
+        // Other contents can have the old size and time, set by hand or by a copy that keeps
+        // times. The change time and the inode tell, but they also differ after a chmod, or on
+        // the next mount of a camera card: the contents decide then.
+        let compare = ctime_ns(&md) != o.ctime_ns || md.ino() as i64 != o.ino;
         if a.yes {
+            if compare {
+                match verify::holds_archived(&ctx.cat, p, &md, &o) {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        crate::note!("warning: kept: {}: it has the size and time of the archived file, but other contents", p.display());
+                        changed += 1;
+                        continue;
+                    }
+                    Err(e) => {
+                        crate::note!("warning: kept: {}: {e:#}", p.display());
+                        changed += 1;
+                        continue;
+                    }
+                }
+            }
             if let Err(e) = std::fs::remove_file(p) {
                 crate::note!("warning: {}: {e}", p.display());
                 continue;
             }
         } else {
             println!("{}", p.display());
+            to_compare += u64::from(compare);
         }
         n += 1;
         bytes += o.size as u64;
     }
     println!(
-        "{} {n} file(s), {}; {short} archived file(s) still lack {} verified copies",
+        "{} {n} file(s), {}; {short} archived file(s) still lack {} verified copies{}{}",
         if a.yes { "deleted" } else { "would delete" },
         human(bytes),
-        a.copies
+        a.copies,
+        if changed > 0 { format!("; {changed} kept, changed since archived") } else { String::new() },
+        if to_compare > 0 { format!("; {to_compare} of them only if their contents are still those archived (attributes or inode differ)") } else { String::new() }
     );
     if a.yes {
         ctx.cat.log_event("prune", &a.job, &format!("{n} files, {}", human(bytes)))?;
@@ -2012,74 +2349,142 @@ pub fn prune(ctx: &Ctx, a: PruneArgs) -> Result<()> {
 pub fn cat(ctx: &Ctx, path: &Path, view: ltoarc_catalog::View, copy: Option<i64>) -> Result<()> {
     use std::io::Write;
     let id = ctx.cat.lookup_path(path.as_os_str().as_bytes())?.ok_or_else(|| anyhow!("{} is not in the catalog", path.display()))?;
+    let over: Vec<_> = ctx.cat.passed_over(id, view)?.into_iter().filter(|(_, o)| o.path_id == id).collect();
+    let (warnings, errors) = restore::passed_over(&ctx.cat, &over, view)?;
+    if let Some(e) = errors.first() {
+        bail!("{e}");
+    }
+    for w in &warnings {
+        crate::note!("warning: {w}");
+    }
     let o = ctx.cat.latest(id, view)?.ok_or_else(|| anyhow!("{} has no version in this view", path.display()))?;
     if o.kind != "file" {
         bail!("{} is a {}, not a file", path.display(), o.kind);
     }
-    if o.status != "ok" {
-        crate::note!("warning: {} is {} in the archive", path.display(), o.status);
+    if o.status == "changed" {
+        crate::note!("warning: {} changed while it was backed up", path.display());
     }
-    let mut starts = std::collections::HashMap::new();
+    let mut starts = restore::StreamStarts::new();
     let pieces = restore::object_pieces(&ctx.cat, &o, 0, copy, &mut starts)?;
-    // Cartridges in the order of the file's data, each read in tape order.
-    let mut by_tape: Vec<(String, Vec<restore::Piece>)> = Vec::new();
-    for (bc, p) in pieces {
-        match by_tape.iter_mut().find(|(b, _)| *b == bc) {
-            Some((_, v)) => v.push(p),
-            None => by_tape.push((bc, vec![p])),
-        }
+    // Not all of it is there (as when its session was asked for): what there is up to the first
+    // gap, then the failure.
+    let missing = o.not_held().map(|why| format!("this version {why}")).or(pieces.missing);
+    let mut todo: Vec<(String, restore::Piece)> = pieces.list.into_iter().enumerate().take_while(|(i, (_, p))| p.chunk.seq == *i as i64).map(|(_, p)| p).collect();
+    if let (Some(why), true) = (&missing, todo.is_empty()) {
+        bail!("{}: {why}", path.display());
     }
-    by_tape.sort_by_key(|(_, v)| v.iter().map(|p| p.chunk.offset).min().unwrap_or(0));
-    let sessions: std::collections::HashSet<i64> = by_tape.iter().flat_map(|(_, v)| v.iter().map(|p| p.session_id)).collect();
+    let sessions: std::collections::HashSet<i64> = todo.iter().map(|(_, p)| p.session_id).collect();
     let deks = restore::session_keys(&ctx.cat, &sessions, &ctx.keys)?;
     let hashes = ctx.cat.hashes(o.data_object())?;
-    let mut hasher = hash::Algo::parse("blake3").expect("built in").hasher();
-    let mut out = std::io::BufWriter::with_capacity(4 << 20, std::io::stdout().lock());
-    let mut at = 0u64;
-    let mut errors = Vec::new();
-    for (bc, mut ps) in by_tape {
-        ps.sort_by_key(|p| (p.placement.partition, p.placement.block, p.placement.offset));
-        let (d, mut drive) = tape::load(ctx, &bc, None)?;
-        let v = ctx.volume(&bc)?;
-        let pace = read_pace(ctx, &d, &v, false)?;
-        restore::read_volume(&mut *drive, &bc, v.uuid.as_deref(), &ps, restore::default_read_buffer(), pace, &deks, &mut errors, &mut |_, offset, data| {
-            if offset < at {
-                bail!("the file's data is not stored in order; use `ltoarc restore` instead");
+    let mut out = Output { out: std::io::BufWriter::with_capacity(4 << 20, std::io::stdout().lock()), at: 0, hasher: hash::Algo::parse("blake3").expect("built in").hasher() };
+    // Copies tried for each chunk that failed, and cartridges that could not be read at all.
+    let mut tried: std::collections::HashMap<i64, Vec<i64>> = std::collections::HashMap::new();
+    let mut unread = std::collections::HashSet::new();
+    while let Some((bc, _)) = todo.first().cloned() {
+        // The file in order: as far as it goes on forwards on one cartridge.
+        let place = |p: &restore::Piece| (p.placement.partition, p.placement.block, p.placement.offset);
+        let n = 1 + todo.windows(2).take_while(|w| w[1].0 == bc && place(&w[0].1) <= place(&w[1].1)).count();
+        let run: Vec<restore::Piece> = todo[..n].iter().map(|(_, p)| p.clone()).collect();
+        let mut done = 0;
+        let mut bad: Option<String> = None;
+        let mut unwritten = None;
+        let r = (|| {
+            let (d, mut drive) = tape::load(ctx, &bc, None)?;
+            let v = ctx.volume(&bc)?;
+            let pace = read_pace(ctx, &d, &v, false)?;
+            restore::read_volume(&mut *drive, &bc, v.uuid.as_deref(), &run, restore::default_read_buffer(), pace, &deks, &mut |_, data| {
+                match data {
+                    Ok((offset, data)) => match out.write(offset, data) {
+                        Ok(()) => done += 1,
+                        Err(e) => {
+                            unwritten = Some(e);
+                            bail!("cannot write");
+                        }
+                    },
+                    // Nothing after it can be written before it.
+                    Err(why) => {
+                        bad = Some(why);
+                        bail!("cannot read");
+                    }
+                }
+                Ok(())
+            })
+        })();
+        if let Some(e) = unwritten {
+            return Err(e.into());
+        }
+        todo.drain(..done);
+        let why = match (bad, r) {
+            (Some(why), _) => {
+                let p = &todo[0].1;
+                tried.entry(p.chunk.id).or_default().push(p.placement.copy);
+                why
             }
-            // Holes of a sparse file.
-            let zeros = vec![0u8; (offset - at).min(1 << 20) as usize];
-            while at < offset {
-                let n = ((offset - at) as usize).min(zeros.len());
-                out.write_all(&zeros[..n])?;
-                hasher.update(&zeros[..n]);
-                at += n as u64;
+            (None, Err(e)) => {
+                unread.insert(bc.clone());
+                format!("{e:#}")
             }
-            out.write_all(data)?;
-            hasher.update(data);
-            at += data.len() as u64;
-            Ok(())
-        })?;
+            (None, Ok(_)) => continue,
+        };
+        // From another copy, then: this piece, and what follows it on that cartridge.
+        let failed = &todo[0].1;
+        let other = match copy {
+            Some(_) => None,
+            None => restore::other_copy(&ctx.cat, failed, tried.get(&failed.chunk.id).map_or(&[], |t| t), &unread, &mut starts)?,
+        };
+        let Some(other) = other else {
+            out.out.flush()?;
+            bail!("{}: only its first {} bytes were written; {bc}: {why}", path.display(), out.at);
+        };
+        crate::note!("warning: {bc}: {why}; going on with copy {} on {}", other.1.placement.copy, other.0);
+        todo[0] = other;
+        for next in todo[1..].iter_mut().filter(|(b, _)| *b == bc) {
+            if let Some(other) = restore::other_copy(&ctx.cat, &next.1, &[next.1.placement.copy], &unread, &mut starts)? {
+                *next = other;
+            }
+        }
     }
-    let zeros = vec![0u8; 1 << 20];
-    while at < o.size as u64 {
-        let n = ((o.size as u64 - at) as usize).min(zeros.len());
-        out.write_all(&zeros[..n])?;
-        hasher.update(&zeros[..n]);
-        at += n as u64;
+    if let Some(why) = missing {
+        out.out.flush()?;
+        bail!("{}: {why}; only its first {} bytes were written", path.display(), out.at);
     }
-    out.flush()?;
-    for (_, e) in &errors {
-        crate::note!("ERROR: {e}");
-    }
+    out.zeros(o.size as u64)?;
+    out.out.flush()?;
     if let Some(h) = hashes.iter().find(|h| h.kind == "content" && h.algo == "blake3") {
-        if hasher.finish() != h.digest {
+        if out.hasher.finish() != h.digest {
             bail!("{}: the data written does not match its BLAKE3 {}", path.display(), h.digest);
         }
     }
-    if !errors.is_empty() {
-        bail!("{} error(s) reading {}", errors.len(), path.display());
-    }
     Ok(())
+}
+
+/// A file written to standard output as its pieces come, and hashed on the way.
+struct Output<W: std::io::Write> {
+    out: W,
+    at: u64,
+    hasher: hash::Hasher,
+}
+
+impl<W: std::io::Write> Output<W> {
+    fn write(&mut self, offset: u64, data: &[u8]) -> std::io::Result<()> {
+        self.zeros(offset)?;
+        self.out.write_all(data)?;
+        self.hasher.update(data);
+        self.at += data.len() as u64;
+        Ok(())
+    }
+
+    /// Holes of a sparse file, up to `end`.
+    fn zeros(&mut self, end: u64) -> std::io::Result<()> {
+        let zeros = vec![0u8; end.saturating_sub(self.at).min(1 << 20) as usize];
+        while self.at < end {
+            let n = ((end - self.at) as usize).min(zeros.len());
+            self.out.write_all(&zeros[..n])?;
+            self.hasher.update(&zeros[..n]);
+            self.at += n as u64;
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]

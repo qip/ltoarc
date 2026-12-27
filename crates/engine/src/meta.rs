@@ -275,6 +275,17 @@ pub fn mknod(path: &Path, mode: u32, rdev: u64) -> io::Result<()> {
     if rc == 0 { Ok(()) } else { Err(io::Error::last_os_error()) }
 }
 
+/// Whether `path`, seen on filesystem `dev` a while ago, has been deleted since: a backup
+/// that finds it gone lacks nothing. Not so when its filesystem went with it (a disk that
+/// dropped out, an unmount): the nearest directory still there is then on another one.
+pub fn deleted(path: &Path, dev: u64) -> bool {
+    match std::fs::symlink_metadata(path) {
+        Err(e) if matches!(e.kind(), io::ErrorKind::NotFound | io::ErrorKind::NotADirectory) => {}
+        _ => return false,
+    }
+    path.ancestors().skip(1).find_map(|p| std::fs::symlink_metadata(p).ok()).is_some_and(|md| md.dev() == dev)
+}
+
 pub fn os(b: &[u8]) -> &Path {
     Path::new(OsStr::from_bytes(b))
 }
@@ -283,6 +294,22 @@ pub fn os(b: &[u8]) -> &Path {
 mod tests {
     use super::*;
     use std::io::{Seek, SeekFrom, Write};
+
+    #[test]
+    fn deleted_or_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let dev = std::fs::metadata(dir.path()).unwrap().dev();
+        let p = dir.path().join("a/b/f");
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(&p, "x").unwrap();
+        assert!(!deleted(&p, dev), "still there");
+        std::fs::remove_file(&p).unwrap();
+        assert!(deleted(&p, dev));
+        std::fs::remove_dir_all(dir.path().join("a")).unwrap();
+        assert!(deleted(&p, dev), "gone with its directories");
+        // Seen on a filesystem that is not there any more.
+        assert!(!deleted(&p, dev + 1));
+    }
 
     #[test]
     fn xattrs_and_sparse() {

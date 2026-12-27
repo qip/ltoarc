@@ -41,6 +41,15 @@ pub enum Error {
     Invalid(String),
 }
 
+impl Error {
+    /// What is on the tape at this place cannot be read (or reached): the drive reported a
+    /// medium error. The drive and the rest of the cartridge may be fine, unlike with other
+    /// errors (transport, hardware, no medium).
+    pub fn is_medium_error(&self) -> bool {
+        matches!(self, Error::Scsi(e) if e.sense().is_some_and(|s| s.key == ltoarc_scsi::SenseKey::MediumError))
+    }
+}
+
 pub type Result<T> = std::result::Result<T, Error>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

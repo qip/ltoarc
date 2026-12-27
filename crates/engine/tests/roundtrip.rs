@@ -6,9 +6,9 @@ use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use ltoarc_catalog::{Catalog, LibraryRow, VolumeRow, View};
+use ltoarc_catalog::{Catalog, LibraryRow, ObjectRow, VolumeRow, View};
 use ltoarc_device::sim::{DriveSpec, LibrarySpec, SimWorld, TapeSpec, WorldSpec, ADDR_DRIVE, ADDR_SLOT};
-use ltoarc_device::{Changer, Generation, MediaKind, TapeDrive};
+use ltoarc_device::{Changer, Generation, MediaKind, Position, ReadStatus, TapeDrive};
 use ltoarc_engine::backup::{self, NoProgress, Options};
 use ltoarc_engine::hash::{self, Mode, Policy};
 use ltoarc_engine::meta;
@@ -1290,6 +1290,92 @@ fn append_only_takes_new_settled_files() {
     assert_eq!(names, ["0001.mp4", "0002.mp4", "0003.mp4"]);
 }
 
+/// Paths on a cartridge someone else wrote, and symbolic links in the destination, do not take
+/// a restore out of it: what they lead to is left out and named, the rest is restored.
+#[test]
+fn restore_stays_in_its_destination() {
+    let _shared = shared();
+    let rig = Rig::new(256 << 20);
+    let real = |n: &str| fs::canonicalize(rig.root.join(n)).unwrap();
+    write(&rig.root.join("good/in.txt"), b"in");
+    write(&rig.root.join("good/dir/linked.txt"), b"linked");
+    write(&rig.root.join("good/dir/empty"), b"");
+    let (cat, vol) = rig.catalog("cat.db", true);
+    let mut drive = rig.drive();
+    let mut o = opts(&rig.root.join("good"));
+    o.map = vec![(real("good"), "/data".into())];
+    let rep = backup::backup(&cat, &mut *drive, &vol, &o, &mut NoProgress).unwrap();
+    // As a scan of a cartridge that holds such a path leaves it in the catalog.
+    let held = cat.resolve(1, View::default()).unwrap().into_iter().find(|(p, _)| p.ends_with(b"/in.txt")).unwrap().1;
+    let path_id = cat.intern_path(b"/data/x/../../../escaped.txt").unwrap();
+    cat.insert_object(&ObjectRow { id: 0, path_id, seq: 1000, data_from: Some(held.id), session_id: rep.session_id, ..held }).unwrap();
+    let dest = rig.root.join("a/b/dest");
+    let elsewhere = rig.root.join("elsewhere");
+    fs::create_dir_all(&elsewhere).unwrap();
+    fs::set_permissions(&elsewhere, fs::Permissions::from_mode(0o700)).unwrap();
+    let mut restore = |setup: &dyn Fn(&Path)| {
+        let _ = fs::remove_dir_all(&dest);
+        fs::create_dir_all(dest.join("data")).unwrap();
+        setup(&dest);
+        let ro = restore::Options { dest: dest.clone(), overwrite: true, ..Default::default() };
+        let plan = restore::plan(&cat, &["/".into()], &ro).unwrap();
+        let barcodes = plan.barcodes();
+        let mut r = Restorer::new(plan, ro).unwrap();
+        for b in barcodes {
+            r.volume(&b, &mut *drive).unwrap();
+        }
+        let rep = r.finish().unwrap();
+        assert_eq!(fs::read(dest.join("data/in.txt")).unwrap(), b"in");
+        for up in [rig.root.join("a/b"), rig.root.join("a"), rig.root.clone()] {
+            assert!(!up.join("escaped.txt").exists(), "{}", up.display());
+        }
+        assert!(rep.errors.iter().any(|e| e.contains("escaped.txt: not restored: \"..\" in its path")), "{:?}", rep.errors);
+        assert_eq!(fs::read_dir(&elsewhere).unwrap().count(), 0, "nothing is written through a link");
+        assert_eq!(fs::metadata(&elsewhere).unwrap().permissions().mode() & 0o777, 0o700, "nor are attributes");
+        rep.errors.iter().filter(|e| e.contains("a symbolic link in")).count()
+    };
+    assert_eq!(restore(&|_| {}), 0);
+    assert_eq!(fs::read(dest.join("data/dir/linked.txt")).unwrap(), b"linked");
+    // A link that leads out: the folder and both files are left out.
+    assert_eq!(restore(&|d| std::os::unix::fs::symlink(&elsewhere, d.join("data/dir")).unwrap()), 3);
+    assert_eq!(restore(&|d| std::os::unix::fs::symlink("/no/such/place", d.join("data/dir")).unwrap()), 3);
+    // One that stays inside is followed, as ever.
+    let inside = restore(&|d| {
+        fs::create_dir(d.join("other")).unwrap();
+        std::os::unix::fs::symlink("../other", d.join("data/dir")).unwrap();
+    });
+    assert_eq!(inside, 0);
+    assert_eq!(fs::read(dest.join("other/linked.txt")).unwrap(), b"linked");
+}
+
+/// A read-only file gets its xattrs back, and root gives files their capabilities back after
+/// their owner, which costs them those.
+#[test]
+fn restore_sets_xattrs_around_owner_and_mode() {
+    let _shared = shared();
+    let rig = Rig::new(256 << 20);
+    let src = rig.root.join("src");
+    write(&src.join("tool"), b"#!/bin/sh");
+    if meta::set_xattr(&src.join("tool"), b"user.tag", b"kept").is_err() {
+        eprintln!("skipping: no user xattrs here");
+        return;
+    }
+    // (cap_net_raw+ep; only root may set it.)
+    let cap = [1u8, 0, 0, 2, 0, 0x20, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    let root = meta::set_xattr(&src.join("tool"), b"security.capability", &cap).is_ok();
+    fs::set_permissions(src.join("tool"), fs::Permissions::from_mode(0o555)).unwrap();
+    let (cat, vol) = rig.catalog("cat.db", true);
+    let mut drive = rig.drive();
+    backup::backup(&cat, &mut *drive, &vol, &opts(&src), &mut NoProgress).unwrap();
+    let dest = rig.root.join("dest");
+    let rep = restore_all(&cat, &mut *drive, &src, &dest, View::default());
+    assert!(rep.errors.is_empty() && rep.warnings.is_empty(), "{:?} {:?}", rep.errors, rep.warnings);
+    assert_eq!(snapshot(&dest), snapshot(&src));
+    if root {
+        assert_eq!(meta::get_xattr(&dest.join("tool"), b"security.capability").unwrap().as_deref(), Some(&cap[..]));
+    }
+}
+
 /// With --dedup all, a file whose fresh sha256 xattr matches an archived file is stored by
 /// reference without being read: the stored digest is believed (the restore brings back
 /// the archived data, not this file's own bytes, which here differ on purpose).
@@ -1345,6 +1431,497 @@ impl backup::NextVolume for PerLane<'_> {
     fn next(&mut self, lane: usize, drive: &mut dyn TapeDrive, full: &VolumeRow) -> anyhow::Result<backup::Next> {
         self.0[lane].next(lane, drive, full)
     }
+}
+
+/// A library with drives D and E, the first cartridge in D and the second in E, both labelled.
+fn pair_rig(capacities: &[u64]) -> (Rig, Catalog, [VolumeRow; 2]) {
+    let tmp = tempfile::tempdir().unwrap();
+    let tapes = (1..)
+        .zip(capacities)
+        .map(|(i, c)| TapeSpec { barcode: Some(format!("AA{i:04}L8")), cartridge: Generation::Lto8, kind: MediaKind::Data, capacity: Some(*c), slot: None })
+        .collect();
+    let world = SimWorld::create(
+        &tmp.path().join("world"),
+        &WorldSpec {
+            libraries: vec![LibrarySpec {
+                name: "lib".into(),
+                slots: 8,
+                ie_slots: 0,
+                drives: vec![DriveSpec::new(Generation::Lto8).serial("D"), DriveSpec::new(Generation::Lto8).serial("E")],
+                tapes,
+            }],
+            standalone: vec![],
+        },
+    )
+    .unwrap();
+    world.changers().unwrap().remove(0).move_medium(ADDR_SLOT, ADDR_DRIVE).unwrap();
+    let rig = Rig { root: tmp.path().to_path_buf(), _tmp: tmp, world };
+    let (cat, v1) = rig.catalog("cat.db", true);
+    let mut second = SimSet { rig: &rig, cat: &cat, rest: ["AA0002L8".to_string()].into(), bay: ADDR_DRIVE + 1 };
+    let v2 = backup::NextVolume::next(&mut second, 0, &mut rig.world.drive("E").unwrap(), &v1).unwrap().volume;
+    (rig, cat, [v1, v2])
+}
+
+/// While a session is written, another process uses the catalog: as data goes to tape, and as
+/// a cartridge is changed.
+#[test]
+fn catalog_is_free_while_a_session_is_written() {
+    struct Busy {
+        other: Catalog,
+        writes: u32,
+        slowest: Duration,
+    }
+    impl Busy {
+        fn write(&mut self) {
+            let t = std::time::Instant::now();
+            self.other.begin().unwrap();
+            self.other.log_event("move", "V", "slot 1 -> drive 0").unwrap();
+            self.other.commit().unwrap();
+            self.writes += 1;
+            self.slowest = self.slowest.max(t.elapsed());
+        }
+    }
+    impl backup::Progress for Busy {
+        fn data(&mut self, _raw: u64, _stored: u64) {
+            self.write();
+        }
+        fn volume(&mut self, _barcode: &str, _copy: u8, _seq: u32) {
+            self.write();
+        }
+    }
+    let _shared = shared();
+    let rig = set_rig(12 << 20, 3);
+    let src = rig.root.join("src");
+    for i in 0..10u64 {
+        write(&src.join(format!("f{i}.bin")), &noise(i, 2 << 20));
+    }
+    let (cat, vol) = rig.catalog("cat.db", true);
+    let mut drive = rig.drive();
+    let mut set = SimSet { rig: &rig, cat: &cat, rest: ["AA0002L8", "AA0003L8"].map(String::from).into(), bay: ADDR_DRIVE };
+    let mut busy = Busy { other: Catalog::open(&rig.root.join("cat.db")).unwrap(), writes: 0, slowest: Duration::ZERO };
+    let lanes = vec![backup::LaneStart { drive: &mut *drive, volume: vol, pace: None }];
+    let rep = backup::backup_parallel(&cat, lanes, &opts(&src), &mut set, &mut busy).unwrap();
+    assert_eq!(rep.status, "complete", "{:?}", rep.warnings);
+    assert!(rep.volumes.len() >= 2, "the session changes cartridges");
+    assert!(busy.writes > 20, "{}", busy.writes);
+    assert!(busy.slowest < Duration::from_secs(20), "waited {:?} for the catalog", busy.slowest);
+    assert_eq!(busy.other.session(&rep.session_uuid.to_string()).unwrap().unwrap().id, rep.session_id);
+    let dest = rig.root.join("restored");
+    let rr = restore_set(&rig, &cat, &mut *drive, &src, &dest);
+    assert!(rr.errors.is_empty(), "{:?}", rr.errors);
+    assert_eq!(snapshot(&dest), snapshot(&src));
+}
+
+/// Two drives share a session. One finishes a cartridge, then the other dies: what was only
+/// on its unfinished cartridge is not listed as saved.
+#[test]
+fn drive_failure_leaves_no_file_wrongly_saved() {
+    struct Failing<'a>(SimSet<'a>);
+    impl backup::NextVolume for Failing<'_> {
+        fn available(&mut self, lane: usize) -> bool {
+            lane == 0 && self.0.available(lane)
+        }
+        fn next(&mut self, lane: usize, drive: &mut dyn TapeDrive, full: &VolumeRow) -> anyhow::Result<backup::Next> {
+            self.0.rig.world.fail_writes_after("E", Some(0)).unwrap();
+            self.0.next(lane, drive, full)
+        }
+    }
+    let _shared = shared();
+    let (rig, cat, [v1, v2]) = pair_rig(&[14 << 20, 256 << 20, 256 << 20]);
+    let src = rig.root.join("src");
+    for i in 0..40u64 {
+        write(&src.join(format!("f{i}.bin")), &noise(i, 2 << 20));
+    }
+    let mut d1 = rig.drive();
+    let mut d2: Box<dyn TapeDrive> = Box::new(rig.world.drive("E").unwrap());
+    let mut set = Failing(SimSet { rig: &rig, cat: &cat, rest: ["AA0003L8".to_string()].into(), bay: ADDR_DRIVE });
+    let lanes = vec![
+        backup::LaneStart { drive: &mut *d1, volume: v1, pace: None },
+        backup::LaneStart { drive: &mut *d2, volume: v2, pace: None },
+    ];
+    let err = backup::backup_parallel(&cat, lanes, &opts(&src), &mut set, &mut NoProgress).unwrap_err();
+    assert!(format!("{err:#}").contains("simulated failure"), "{err:#}");
+    rig.world.fail_writes_after("E", None).unwrap();
+    let sessions = cat.sessions().unwrap();
+    assert_eq!(sessions.len(), 1, "the finished cartridge keeps its part");
+    let root = cat.lookup_path(src.as_os_str().as_encoded_bytes()).unwrap().unwrap();
+    let files: Vec<_> = cat.resolve(root, View { as_of: None, session: Some(sessions[0].id) }).unwrap().into_iter().filter(|(_, o)| o.kind == "file").collect();
+    let whole = |o: &ltoarc_catalog::ObjectRow| cat.chunk_placements(o.id).unwrap().iter().map(|p| p.chunk.raw_len).sum::<i64>() == 2 << 20;
+    assert!(files.iter().any(|(_, o)| o.status == "ok") && files.iter().any(|(_, o)| o.status == "truncated"));
+    for (p, o) in &files {
+        assert_eq!(o.status == "ok", whole(o), "{}: {}", String::from_utf8_lossy(p), o.status);
+    }
+    // Recovering its cartridge adds what did reach it.
+    let v2 = cat.volume("AA0002L8").unwrap().unwrap();
+    let r = ltoarc_engine::recover::recover_volume(&cat, &mut *d2, &v2, &[]).unwrap();
+    assert_eq!(r.state, "recovered");
+    let ok = |files: &[(Vec<u8>, ltoarc_catalog::ObjectRow)]| files.iter().filter(|(_, o)| o.status == "ok").count();
+    let after: Vec<_> = cat.resolve(root, View { as_of: None, session: Some(sessions[0].id) }).unwrap().into_iter().filter(|(_, o)| o.kind == "file").collect();
+    assert!(ok(&after) > ok(&files), "{} then {}", ok(&files), ok(&after));
+    for (p, o) in &after {
+        assert_eq!(o.status == "ok", whole(o), "{}: {}", String::from_utf8_lossy(p), o.status);
+    }
+}
+
+/// Every file of a session: status, size, and the copies that hold all of it.
+fn files_of(cat: &Catalog, src: &Path, session: i64) -> BTreeMap<String, (String, i64, Vec<i64>)> {
+    let root = cat.lookup_path(src.as_os_str().as_encoded_bytes()).unwrap().unwrap();
+    cat.resolve(root, View { as_of: None, session: Some(session) })
+        .unwrap()
+        .into_iter()
+        .filter(|(_, o)| o.kind == "file")
+        .map(|(p, o)| {
+            let mut held: BTreeMap<i64, i64> = BTreeMap::new();
+            for c in cat.chunk_placements(o.id).unwrap() {
+                *held.entry(c.placement.copy).or_default() += c.chunk.raw_len;
+            }
+            let copies = held.into_iter().filter(|h| h.1 == o.size).map(|h| h.0).collect();
+            (String::from_utf8_lossy(&p).into_owned(), (o.status, o.size, copies))
+        })
+        .collect()
+}
+
+/// An empty catalog fed by scanning cartridges, in the order given.
+fn scanned(rig: &Rig, name: &str, barcodes: &[&str]) -> (Catalog, Vec<scan::Report>) {
+    let (cat, _) = rig.catalog(name, false);
+    let lib = cat.libraries().unwrap().remove(0);
+    let mut drive = rig.drive();
+    let reports = barcodes
+        .iter()
+        .map(|b| {
+            load_tape_at(rig, &mut *drive, b, ADDR_DRIVE);
+            let generation = ltoarc_device::parse_barcode(b).generation.unwrap().name();
+            let (v, _) = cat.volume_seen(b, Some(generation), "data", lib.id, ADDR_DRIVE as i64).unwrap();
+            scan::scan_volume(&cat, &mut *drive, &v, false, &[]).unwrap()
+        })
+        .collect();
+    (cat, reports)
+}
+
+/// Put the cartridge in drive E in slot `slot`.
+fn empty_e(rig: &Rig, slot: u16) {
+    rig.world.drive("E").unwrap().unload().unwrap();
+    rig.world.changers().unwrap().remove(0).move_medium(ADDR_DRIVE + 1, ADDR_SLOT + slot).unwrap();
+}
+
+/// Restore everything from copy `copy` (None: wherever the data is), changing cartridges in
+/// drive D.
+fn restore_copy(rig: &Rig, cat: &Catalog, src: &Path, dest: &Path, copy: Option<i64>) -> restore::Report {
+    let o = restore::Options { dest: dest.to_path_buf(), strip_prefix: Some(src.to_path_buf()), copy, ..Default::default() };
+    let plan = restore::plan(cat, &[src.to_path_buf()], &o).unwrap();
+    let barcodes = plan.barcodes();
+    let mut r = Restorer::new(plan, o).unwrap();
+    let mut drive = rig.drive();
+    for b in barcodes {
+        load_tape_at(rig, &mut *drive, &b, ADDR_DRIVE);
+        r.volume(&b, &mut *drive).unwrap();
+    }
+    r.finish().unwrap()
+}
+
+fn copy_options() -> backup::copy::CopyOptions {
+    backup::copy::CopyOptions { ring: ltoarc_engine::ringbuf::Config::new(4 << 20), read_buffer: 8 << 20, keys: vec![], source_pace: None, match_rate: None }
+}
+
+/// The catalog is lost: scanning every cartridge of a session, first copy first or last,
+/// brings back all copies of it.
+#[test]
+fn every_copy_can_be_scanned() {
+    let _shared = shared();
+    // Copy 1 on AA0001L8 and AA0002L8, copy 2 on AA0003L8.
+    let (rig, cat, [v1, _]) = pair_rig(&[14 << 20, 256 << 20, 256 << 20]);
+    let src = rig.root.join("src");
+    write(&src.join("big.bin"), &noise(1, 9 << 20));
+    write(&src.join("later.bin"), &noise(2, 8 << 20));
+    write(&src.join("empty"), b"");
+    for i in 0..40u64 {
+        write(&src.join(format!("small/{i}")), &noise(10 + i, 5000));
+    }
+    let before = snapshot(&src);
+    let mut drive = rig.drive();
+    let mut set = SimSet { rig: &rig, cat: &cat, rest: ["AA0002L8"].map(String::from).into(), bay: ADDR_DRIVE };
+    empty_e(&rig, 6);
+    let rep = backup::backup_spanning(&cat, &mut *drive, &v1, &opts(&src), &mut set, &mut NoProgress).unwrap();
+    assert_eq!((rep.status.as_str(), rep.volumes.len()), ("complete", 2), "{:?}", rep.warnings);
+    let mut dest: Box<dyn TapeDrive> = Box::new(rig.world.drive("E").unwrap());
+    let mut dset = SimSet { rig: &rig, cat: &cat, rest: ["AA0003L8"].map(String::from).into(), bay: ADDR_DRIVE + 1 };
+    let first = backup::NextVolume::next(&mut dset, 0, &mut *dest, &v1).unwrap().volume;
+    let mut source = SimSource { rig: &rig, drive };
+    let lane = backup::LaneStart { drive: &mut *dest, volume: first, pace: None };
+    let c = backup::copy::copy_session(&cat, rep.session_id, 1, 2, &mut source, lane, &copy_options(), &mut dset, &mut NoProgress).unwrap();
+    assert!(c.errors.is_empty(), "{:?}", c.errors);
+    assert!(cat.whole_copy(rep.session_id, 1).unwrap() && cat.whole_copy(rep.session_id, 2).unwrap());
+    let known = files_of(&cat, &src, rep.session_id);
+    assert!(known.values().all(|f| f.0 == "ok" && (f.1 == 0 || f.2 == [1, 2])), "{known:?}");
+    let original = cat.session(&rep.session_uuid.to_string()).unwrap().unwrap();
+    empty_e(&rig, 5);
+
+    for (n, order) in [["AA0001L8", "AA0002L8", "AA0003L8"], ["AA0003L8", "AA0002L8", "AA0001L8"], ["AA0002L8", "AA0001L8", "AA0003L8"]].iter().enumerate() {
+        let (cat2, reports) = scanned(&rig, &format!("scan{n}.db"), order);
+        for r in &reports {
+            assert!(r.errors.is_empty() && r.notes.is_empty() && r.added.len() == 1, "{order:?}: {:?} {:?}", r.errors, r.notes);
+        }
+        let s = cat2.sessions().unwrap();
+        assert_eq!(s.len(), 1);
+        assert_eq!((s[0].status.as_str(), s[0].files, s[0].bytes), ("complete", original.files, original.bytes), "{order:?}");
+        assert_eq!(files_of(&cat2, &src, s[0].id), known, "{order:?}");
+        for copy in [1, 2] {
+            let dir = rig.root.join(format!("restored-{n}-{copy}"));
+            let rr = restore_copy(&rig, &cat2, &src, &dir, Some(copy));
+            assert!(rr.errors.is_empty(), "{:?}", rr.errors);
+            assert_eq!(snapshot(&dir), before, "{order:?} copy {copy}");
+        }
+        // Again: nothing new.
+        let (v, _) = cat2.volume_seen("AA0003L8", Some("LTO-8"), "data", cat2.libraries().unwrap()[0].id, ADDR_DRIVE as i64).unwrap();
+        let mut d = rig.drive();
+        load_tape_at(&rig, &mut *d, "AA0003L8", ADDR_DRIVE);
+        assert_eq!(scan::scan_volume(&cat2, &mut *d, &v, false, &[]).unwrap().skipped.len(), 1);
+    }
+
+    // One cartridge of two: the file that goes on to the other is not listed as whole, and is
+    // once that one has been scanned too.
+    for (n, order) in [["AA0001L8", "AA0002L8"], ["AA0002L8", "AA0001L8"]].iter().enumerate() {
+        let (one, _) = scanned(&rig, &format!("one{n}.db"), &order[..1]);
+        let f = files_of(&one, &src, one.sessions().unwrap()[0].id);
+        assert_eq!(f.values().filter(|f| f.0 == "truncated").count(), 1, "{order:?}: {f:?}");
+        assert!(f.values().all(|f| f.0 == "truncated" || f.1 == 0 || f.2 == [1]), "{order:?}: {f:?}");
+        let (both, _) = scanned(&rig, &format!("one{n}.db"), &order[1..]);
+        assert!(files_of(&both, &src, both.sessions().unwrap()[0].id).values().all(|f| f.0 == "ok"), "{order:?}");
+    }
+}
+
+/// A copy made from the source files lacks one that had changed: scanning that copy says
+/// nothing against the first one, in either order.
+#[test]
+fn copy_with_a_file_missing_can_be_scanned() {
+    let _shared = shared();
+    let (rig, cat, [v1, v2]) = pair_rig(&[256 << 20, 256 << 20]);
+    let src = rig.root.join("src");
+    write(&src.join("keep.bin"), &noise(1, 3 << 20));
+    write(&src.join("later.bin"), &noise(2, 3 << 20));
+    for i in 0..20u64 {
+        write(&src.join(format!("small/{i}")), &noise(10 + i, 3000));
+    }
+    let before = snapshot(&src);
+    let mut d1 = rig.drive();
+    let rep = backup::backup(&cat, &mut *d1, &v1, &opts(&src), &mut NoProgress).unwrap();
+    write(&src.join("later.bin"), &noise(4, 3 << 20));
+    write(&src.join("small/7"), &noise(400, 3000));
+    let mut d2: Box<dyn TapeDrive> = Box::new(rig.world.drive("E").unwrap());
+    let fo = backup::from_source::FromSourceOptions { ring: ltoarc_engine::ringbuf::Config::new(4 << 20), keys: vec![], zstd_level: None };
+    let lane = backup::LaneStart { drive: &mut *d2, volume: v2, pace: None };
+    let c = backup::from_source::copy_from_source(&cat, rep.session_id, 2, lane, &fo, &mut backup::SingleVolume, &mut NoProgress).unwrap();
+    assert_eq!(c.errors.len(), 2, "{:?}", c.errors);
+    assert!(cat.whole_copy(rep.session_id, 1).unwrap() && !cat.whole_copy(rep.session_id, 2).unwrap());
+    let known = files_of(&cat, &src, rep.session_id);
+    assert_eq!(known.values().filter(|f| f.0 == "ok" && f.2 == [1]).count(), 2, "{known:?}");
+    empty_e(&rig, 5);
+    for (n, order) in [["AA0001L8", "AA0002L8"], ["AA0002L8", "AA0001L8"]].iter().enumerate() {
+        let (cat2, reports) = scanned(&rig, &format!("scan{n}.db"), order);
+        assert!(reports.iter().all(|r| r.errors.is_empty()), "{order:?}: {reports:?}");
+        let id = cat2.sessions().unwrap()[0].id;
+        assert_eq!(files_of(&cat2, &src, id), known, "{order:?}");
+        let dir = rig.root.join(format!("restored-{n}"));
+        let rr = restore_copy(&rig, &cat2, &src, &dir, None);
+        assert!(rr.errors.is_empty(), "{:?}", rr.errors);
+        assert_eq!(snapshot(&dir), before);
+    }
+}
+
+/// Making a second copy is interrupted: its cartridge is recovered and used again, the
+/// session is as complete as before, and the cut copy does not pass for a whole one.
+#[test]
+fn interrupted_copy_is_recovered() {
+    use ltoarc_engine::recover::recover_volume;
+    let _shared = shared();
+    let (rig, cat, [v1, v2]) = pair_rig(&[256 << 20, 256 << 20, 256 << 20]);
+    let src = rig.root.join("src");
+    for i in 0..6u64 {
+        write(&src.join(format!("f{i}.bin")), &noise(i, 2 << 20));
+    }
+    for i in 0..40u64 {
+        write(&src.join(format!("small/{i}")), &noise(50 + i, 4000));
+    }
+    let before = snapshot(&src);
+    let mut d1 = rig.drive();
+    let rep = backup::backup(&cat, &mut *d1, &v1, &opts(&src), &mut NoProgress).unwrap();
+    let known = files_of(&cat, &src, rep.session_id);
+    let original = cat.session(&rep.session_uuid.to_string()).unwrap().unwrap();
+    let mut source = SimSource { rig: &rig, drive: d1 };
+    let mut d2: Box<dyn TapeDrive> = Box::new(rig.world.drive("E").unwrap());
+    let copy = |to: i64, from: i64, d: &mut dyn TapeDrive, v: &VolumeRow, source: &mut SimSource| {
+        let lane = backup::LaneStart { drive: d, volume: v.clone(), pace: None };
+        backup::copy::copy_session(&cat, rep.session_id, from, to, source, lane, &copy_options(), &mut backup::SingleVolume, &mut NoProgress)
+    };
+    rig.world.fail_writes_after("E", Some(100)).unwrap();
+    assert!(copy(2, 1, &mut *d2, &v2, &mut source).is_err());
+    rig.world.fail_writes_after("E", None).unwrap();
+    assert_eq!(files_of(&cat, &src, rep.session_id), known, "a failed copy leaves the catalog as it was");
+
+    // Another cartridge takes copy 2 before the cut one is recovered.
+    let other = rig.root.join("other.db");
+    cat.copy_to(&other).unwrap();
+    let r = recover_volume(&cat, &mut *d2, &v2, &[]).unwrap();
+    assert_eq!(r.state, "recovered");
+    assert!(r.scan.errors.iter().all(|e| e.contains("stream ended inside")), "{:?}", r.scan.errors);
+    assert_eq!(r.scan.notes.len(), 1, "{:?}", r.scan.notes);
+    let now = cat.session(&rep.session_uuid.to_string()).unwrap().unwrap();
+    assert_eq!((now.status, now.files, now.bytes, now.stats), (original.status, original.files, original.bytes, original.stats));
+    let files = files_of(&cat, &src, rep.session_id);
+    assert!(files.values().all(|f| f.0 == "ok" && f.2.contains(&1)), "{files:?}");
+    assert!(files.values().any(|f| f.2 == [1, 2]) && files.values().any(|f| f.2 == [1]), "{files:?}");
+    assert!(!cat.whole_copy(rep.session_id, 2).unwrap());
+    // Copying again onto the same cartridge works.
+    let v2 = cat.volume("AA0002L8").unwrap().unwrap();
+    let c = copy(3, 1, &mut *d2, &v2, &mut source).unwrap();
+    assert!(c.errors.is_empty() && c.copy == 3, "{:?}", c.errors);
+    assert!(cat.whole_copy(rep.session_id, 3).unwrap());
+    let v = verify::verify_volume(&cat, &mut *d2, &cat.volume("AA0002L8").unwrap().unwrap(), &[]).unwrap();
+    assert!(v.errors.is_empty() && v.missing == 0, "{:?}", v.errors);
+
+    // Without the first cartridge, the second alone restores everything.
+    cat.forget_volume(v1.id).unwrap();
+    let dir = rig.root.join("restored");
+    empty_e(&rig, 5);
+    let rr = restore_copy(&rig, &cat, &src, &dir, None);
+    assert!(rr.errors.is_empty(), "{:?}", rr.errors);
+    assert_eq!(snapshot(&dir), before);
+
+    // The other catalog: copy 2 was made again on a third cartridge, then the cut one turns up.
+    let cat = Catalog::open(&other).unwrap();
+    let mut third = SimSet { rig: &rig, cat: &cat, rest: ["AA0003L8".to_string()].into(), bay: ADDR_DRIVE + 1 };
+    let v3 = backup::NextVolume::next(&mut third, 0, &mut *d2, &v1).unwrap().volume;
+    let lane = backup::LaneStart { drive: &mut *d2, volume: v3, pace: None };
+    let c = backup::copy::copy_session(&cat, rep.session_id, 1, 2, &mut source, lane, &copy_options(), &mut backup::SingleVolume, &mut NoProgress).unwrap();
+    assert_eq!(c.copy, 2);
+    load_tape_at(&rig, &mut *d2, "AA0002L8", ADDR_DRIVE + 1);
+    let r = scan::scan_volume(&cat, &mut *d2, &cat.volume("AA0002L8").unwrap().unwrap(), false, &[]).unwrap();
+    assert_eq!(r.added.len(), 2, "{:?}", r.errors);
+    assert!(cat.whole_copy(rep.session_id, 2).unwrap(), "the copy on the third cartridge is untouched");
+    let on = |copy: i64| cat.session_volumes(rep.session_id).unwrap().into_iter().filter(|sv| sv.copy == copy).map(|sv| cat.volume_by_id(sv.volume_id).unwrap().unwrap().barcode).collect::<Vec<_>>();
+    assert_eq!((on(1), on(2), on(3).len() + on(4).len()), (vec!["AA0001L8".to_string()], vec!["AA0003L8".to_string()], 2));
+    assert!(files_of(&cat, &src, rep.session_id).values().all(|f| f.0 == "ok"));
+    // A cut copy is not passed on as if it were whole.
+    let cut = if cat.whole_copy(rep.session_id, 3).unwrap() { 4 } else { 3 };
+    load_tape_at(&rig, &mut *d2, "AA0003L8", ADDR_DRIVE + 1);
+    let lane = backup::LaneStart { drive: &mut *d2, volume: cat.volume("AA0003L8").unwrap().unwrap(), pace: None };
+    let err = backup::copy::copy_session(&cat, rep.session_id, cut, 5, &mut source, lane, &copy_options(), &mut backup::SingleVolume, &mut NoProgress).unwrap_err();
+    assert!(format!("{err:#}").contains("was interrupted"), "{err:#}");
+}
+
+/// A session loses its first or its last cartridge: a copy of what is left can still be made,
+/// but not while another copy has all of it. The new copy says what it holds, on its own too.
+#[test]
+fn copy_of_a_session_that_lost_a_cartridge() {
+    let _shared = shared();
+    for lost in [0, 1] {
+        // Copy 1 on AA0001L8 and AA0002L8 (big.bin on both), copy 2 on AA0003L8.
+        let (rig, cat, [v1, v2]) = pair_rig(&[14 << 20, 256 << 20, 256 << 20, 256 << 20]);
+        let src = rig.root.join("src");
+        write(&src.join("a.bin"), &noise(1, 4 << 20));
+        write(&src.join("big.bin"), &noise(2, 14 << 20));
+        write(&src.join("later.bin"), &noise(3, 5 << 20));
+        empty_e(&rig, 5);
+        let mut d1 = rig.drive();
+        let mut set = SimSet { rig: &rig, cat: &cat, rest: ["AA0002L8".to_string()].into(), bay: ADDR_DRIVE };
+        let mut o = opts(&src);
+        o.large_workers = 1;
+        let rep = backup::backup_spanning(&cat, &mut *d1, &v1, &o, &mut set, &mut NoProgress).unwrap();
+        assert_eq!((rep.status.as_str(), rep.volumes.len()), ("complete", 2));
+        let v2 = cat.volume_by_id(v2.id).unwrap().unwrap();
+        let mut source = SimSource { rig: &rig, drive: d1 };
+        let mut d2: Box<dyn TapeDrive> = Box::new(rig.world.drive("E").unwrap());
+        let copy = |bc: &str, from: i64, to: i64, source: &mut SimSource, d: &mut dyn TapeDrive| {
+            let mut one = SimSet { rig: &rig, cat: &cat, rest: [bc.to_string()].into(), bay: ADDR_DRIVE + 1 };
+            let v = backup::NextVolume::next(&mut one, 0, d, &v1).unwrap().volume;
+            let lane = backup::LaneStart { drive: d, volume: v, pace: None };
+            backup::copy::copy_session(&cat, rep.session_id, from, to, source, lane, &copy_options(), &mut backup::SingleVolume, &mut NoProgress)
+        };
+        let c = copy("AA0003L8", 1, 2, &mut source, &mut *d2).unwrap();
+        assert!(c.errors.is_empty() && c.warnings.is_empty(), "{:?} {:?}", c.errors, c.warnings);
+        let gone = [&v1, &v2][lost];
+        cat.forget_volume(gone.id).unwrap();
+        assert_eq!(cat.all_parts(rep.session_id, 1).unwrap(), lost == 1, "a missing last part does not show");
+        assert!(!cat.lost_data(rep.session_id).unwrap());
+        let e = format!("{:#}", copy("AA0004L8", 1, 3, &mut source, &mut *d2).unwrap_err());
+        assert!(e.contains(["lacks a cartridge", "ends before the session does"][lost]), "{e}");
+        // Nor has any other copy what was on it.
+        cat.forget_volume(cat.volume("AA0003L8").unwrap().unwrap().id).unwrap();
+        assert!(cat.lost_data(rep.session_id).unwrap());
+        let known = files_of(&cat, &src, rep.session_id);
+        let whole: Vec<&String> = known.iter().filter(|(_, f)| f.0 == "ok").map(|(p, _)| p).collect();
+        assert!(!whole.is_empty() && whole.len() < 3, "{known:?}");
+        let c = copy("AA0004L8", 1, 3, &mut source, &mut *d2).unwrap();
+        assert!(c.errors.is_empty() && c.warnings.len() == 1 && c.warnings[0].contains("the new copy has what is left"), "{:?} {:?}", c.errors, c.warnings);
+        let v4 = cat.volume("AA0004L8").unwrap().unwrap();
+        let v = verify::verify_volume(&cat, &mut *d2, &v4, &[]).unwrap();
+        assert!(v.errors.is_empty() && v.missing == 0, "{:?}", v.errors);
+        // The other cartridge goes too, and with it the catalog: the new one alone tells the
+        // same about each file.
+        cat.forget_volume([&v2, &v1][lost].id).unwrap();
+        let known = files_of(&cat, &src, rep.session_id);
+        let (fresh, _) = rig.catalog("fresh.db", false);
+        let lib = fresh.libraries().unwrap().remove(0);
+        let (v4, _) = fresh.volume_seen("AA0004L8", Some("LTO-8"), "data", lib.id, ADDR_DRIVE as i64 + 1).unwrap();
+        let r = scan::scan_volume(&fresh, &mut *d2, &v4, false, &[]).unwrap();
+        let sid = fresh.sessions().unwrap()[0].id;
+        let scanned = files_of(&fresh, &src, sid);
+        for (p, f) in &known {
+            assert_eq!(scanned.get(p).is_some_and(|s| s.0 == "ok"), f.0 == "ok", "{p}: {known:?} {scanned:?} {:?}", r.errors);
+        }
+    }
+}
+
+/// A backup writing two copies dies with both cartridges open: each is recovered, a file cut
+/// on both keeps as much as the longer part, and both cartridges are usable again.
+#[test]
+fn interrupted_two_copy_backup_is_recovered() {
+    use ltoarc_engine::recover::recover_volume;
+    let _shared = shared();
+    let (rig, cat, [v1, v2]) = pair_rig(&[256 << 20, 256 << 20]);
+    let src = rig.root.join("src");
+    for i in 0..8u64 {
+        write(&src.join(format!("f{i}.bin")), &noise(i, 2 << 20));
+    }
+    let (mut d1, mut d2): (Box<dyn TapeDrive>, Box<dyn TapeDrive>) = (rig.drive(), Box::new(rig.world.drive("E").unwrap()));
+    let mut o = opts(&src);
+    o.copies = 2;
+    let mut both = |cat: &Catalog, v1: &VolumeRow, v2: &VolumeRow| {
+        let lanes = vec![
+            vec![backup::LaneStart { drive: &mut *d1, volume: v1.clone(), pace: None }],
+            vec![backup::LaneStart { drive: &mut *d2, volume: v2.clone(), pace: None }],
+        ];
+        backup::backup_copies(cat, lanes, &o, &mut backup::SingleVolume, &mut NoProgress)
+    };
+    rig.world.fail_writes_after("D", Some(150)).unwrap();
+    rig.world.fail_writes_after("E", Some(60)).unwrap();
+    assert!(both(&cat, &v1, &v2).is_err());
+    rig.world.fail_writes_after("D", None).unwrap();
+    rig.world.fail_writes_after("E", None).unwrap();
+    assert!(cat.sessions().unwrap().is_empty());
+    let (mut e1, mut e2) = (rig.drive(), rig.world.drive("E").unwrap());
+    // Whichever is recovered first says the same in the end.
+    let other = rig.root.join("other.db");
+    cat.copy_to(&other).unwrap();
+    let mut results = Vec::new();
+    let other = Catalog::open(&other).unwrap();
+    let (s1, s2) = (cat.volume("AA0001L8").unwrap().unwrap(), cat.volume("AA0002L8").unwrap().unwrap());
+    let r = [recover_volume(&cat, &mut *e1, &s1, &[]).unwrap(), recover_volume(&cat, &mut e2, &s2, &[]).unwrap()];
+    assert!(r.iter().all(|r| r.state == "recovered" || r.state == "nothing written"), "{r:?}");
+    scan::scan_volume(&other, &mut e2, &s2, false, &[]).unwrap();
+    scan::scan_volume(&other, &mut *e1, &s1, false, &[]).unwrap();
+    for c in [&cat, &other] {
+        let sessions = c.sessions().unwrap();
+        assert_eq!((sessions.len(), sessions[0].status.as_str()), (1, "partial"));
+        let f = files_of(c, &src, sessions[0].id);
+        assert!(f.values().all(|f| if f.2.is_empty() { f.0 == "truncated" } else { f.0 == "ok" || f.0 == "truncated" }), "{f:?}");
+        assert!(f.values().any(|f| f.0 == "ok"), "{f:?}");
+        results.push(f);
+    }
+    assert_eq!(results[0], results[1]);
+    let rep = both(&cat, &cat.volume("AA0001L8").unwrap().unwrap(), &cat.volume("AA0002L8").unwrap().unwrap()).unwrap();
+    assert_eq!(rep.status, "complete");
+    assert!(cat.whole_copy(rep.session_id, 1).unwrap() && cat.whole_copy(rep.session_id, 2).unwrap());
 }
 
 /// One read of the source, two copies: copy 1 on LTO-8 cartridges in one drive, copy 2 on
@@ -1499,10 +2076,442 @@ fn deferred_copy_from_source() {
     assert!(rr.errors.is_empty(), "{:?}", rr.errors);
     assert_eq!(snapshot(&rig.root.join("from-copy2")), before);
     // The changed file has no copy 2; copy 1 still restores it as it was.
-    assert!(restore_from(&src.join("later.bin"), Some(2), "later2", &mut *dest, ADDR_DRIVE + 1).is_err());
+    let rr = restore_from(&src.join("later.bin"), Some(2), "later2", &mut *dest, ADDR_DRIVE + 1).unwrap();
+    assert!(rr.errors.len() == 1 && rr.errors[0].contains("copy 2 does not hold its data"), "{:?}", rr.errors);
+    assert!(!rig.root.join("later2/later.bin").exists());
     let mut d1 = rig.drive();
     restore_from(&src.join("later.bin"), Some(1), "later1", &mut *d1, ADDR_DRIVE).unwrap();
     assert_eq!(fs::read(rig.root.join("later1/later.bin")).unwrap(), noise(2, 3 << 20));
+}
+
+// ---------------------------------------------------------------------------------------
+// Damaged cartridges
+
+/// Two copies written at once: copy 1 on AA0001L8 in drive D, copy 2 on AA0002L8 in drive E.
+fn two_copies(tree: impl FnOnce(&Path)) -> (Rig, Catalog, PathBuf, backup::Report) {
+    let (rig, cat, [v1, v2]) = pair_rig(&[256 << 20, 256 << 20]);
+    let src = rig.root.join("src");
+    tree(&src);
+    let (mut d1, mut d2) = (rig.drive(), rig.world.drive("E").unwrap());
+    let mut o = opts(&src);
+    o.copies = 2;
+    let mut none = SimSet { rig: &rig, cat: &cat, rest: Default::default(), bay: ADDR_DRIVE };
+    let lane = |drive, volume| vec![backup::LaneStart { drive, volume, pace: None }];
+    let rep = backup::backup_copies(&cat, vec![lane(&mut *d1, v1), lane(&mut d2, v2)], &o, &mut none, &mut NoProgress).unwrap();
+    assert_eq!(rep.status, "complete", "{:?}", rep.warnings);
+    (rig, cat, src, rep)
+}
+
+/// Restore `what` with the cartridges `there`, each in the drive of that serial, and other
+/// copies where those fail, as `ltoarc restore` does.
+fn restore_from_drives(rig: &Rig, cat: &Catalog, what: &Path, o: restore::Options, there: &[(&str, &str)]) -> restore::Report {
+    let plan = restore::plan(cat, &[what.to_path_buf()], &o).unwrap();
+    let mut todo = plan.barcodes();
+    let mut r = Restorer::new(plan, o).unwrap();
+    while !todo.is_empty() {
+        for b in &todo {
+            match there.iter().find(|(barcode, _)| barcode == b) {
+                Some((_, d)) => r.volume(b, &mut rig.world.drive(d).unwrap()).unwrap(),
+                None => r.skip_volume(b, "it is in no library"),
+            }
+        }
+        todo = r.other_copies(cat).unwrap();
+    }
+    r.finish().unwrap()
+}
+
+/// Where each chunk of `file` starts on the cartridge of `copy`: (block, file offset, length).
+fn chunk_blocks(cat: &Catalog, file: &Path, copy: i64) -> Vec<(u64, u64, u64)> {
+    let id = cat.lookup_path(file.as_os_str().as_encoded_bytes()).unwrap().unwrap();
+    let o = cat.latest(id, View::default()).unwrap().unwrap();
+    let all = cat.chunk_placements(o.id).unwrap();
+    all.iter().filter(|c| c.placement.copy == copy).map(|c| (c.placement.block as u64, c.chunk.offset as u64, c.chunk.raw_len as u64)).collect()
+}
+
+/// The parts of two trees that differ: relative paths. (Directories: only by their mode, as
+/// their size goes with what is in them.)
+fn differences(a: &BTreeMap<PathBuf, String>, b: &BTreeMap<PathBuf, String>) -> Vec<String> {
+    let of = |t: &BTreeMap<PathBuf, String>, p: &PathBuf| {
+        t.get(p).map(|d| if d.starts_with("dir ") { d.split(' ').take(2).collect::<Vec<_>>().join(" ") } else { d.clone() })
+    };
+    let mut all: Vec<&PathBuf> = a.keys().chain(b.keys()).filter(|p| of(a, p) != of(b, p)).collect();
+    all.sort();
+    all.dedup();
+    all.into_iter().map(|p| p.display().to_string()).collect()
+}
+
+fn damaged_tree(src: &Path) {
+    write(&src.join("a.bin"), &noise(1, 3 << 20));
+    write(&src.join("b.bin"), &noise(2, 2 << 20));
+    write(&src.join("c/deep.bin"), &noise(3, 1 << 20));
+    for i in 0..60u64 {
+        write(&src.join(format!("small/{i:02}")), &noise(10 + i, 9000));
+    }
+    fs::hard_link(src.join("a.bin"), src.join("a.link")).unwrap();
+    fs::hard_link(src.join("b.bin"), src.join("b.link")).unwrap();
+    std::os::unix::fs::symlink("b.bin", src.join("link")).unwrap();
+    let _ = meta::set_xattr(&src.join("b.bin"), b"user.tag", b"kept");
+    for f in ["b.bin", "c/deep.bin", "c"] {
+        fs::set_permissions(src.join(f), fs::Permissions::from_mode(0o750)).unwrap();
+        meta::set_times(&src.join(f), 1_000_000_000_000_000_000, 1_500_000_000_000_000_000).unwrap();
+    }
+}
+
+/// Blocks that cannot be read cost the files they hit, and only those: everything else is
+/// restored with its metadata and links, a file that lacks data is an error and never looks
+/// like a good one, and what is at its destination stays.
+#[test]
+fn bad_blocks_cost_only_the_files_they_hit() {
+    let _shared = shared();
+    let rig = Rig::new(256 << 20);
+    let src = rig.root.join("src");
+    damaged_tree(&src);
+    let (cat, vol) = rig.catalog("cat.db", true);
+    let mut drive = rig.drive();
+    let rep = backup::backup(&cat, &mut *drive, &vol, &opts(&src), &mut NoProgress).unwrap();
+    assert_eq!(rep.status, "complete");
+    let good = snapshot(&src);
+    // Inside a chunk of a.bin: its 5th; and one of its 9th, where the chunk begins.
+    let a = chunk_blocks(&cat, &src.join("a.bin"), 1);
+    let bad = [a[4].0 + 2, a[8].0];
+    rig.world.set_bad_blocks("AA0001L8", bad).unwrap();
+    // What ends or starts in a block next to them is lost with it: the chunk before the 9th
+    // ends in the block it begins in.
+    let lost: Vec<usize> = vec![4, 7, 8];
+
+    let dest = rig.root.join("restored");
+    let r = restore_all(&cat, &mut *drive, &src, &dest, View::default());
+    let back = snapshot(&dest);
+    assert_eq!(differences(&good, &back), ["a.bin", "a.bin.incomplete", "a.link"]);
+    assert!(!dest.join("a.bin").exists() && !dest.join("a.link").exists());
+    assert_eq!(r.errors.len(), 2, "{:?}", r.errors);
+    let bytes: u64 = lost.iter().map(|&i| a[i].2).sum();
+    let e = &r.errors[0];
+    assert!(e.contains(&format!("{bytes} of its {} bytes", 3 << 20)) && e.contains("a.bin.incomplete"), "{e}");
+    assert!(bad.iter().all(|b| e.contains(&format!("block {b} cannot be read"))) && e.contains("unrecovered read error"), "{e}");
+    assert!(r.errors[1].contains("a.link: it is a hard link to"), "{:?}", r.errors);
+    assert_eq!(r.read.bad.len(), 2, "{:?}", r.read.bad);
+    assert_eq!(fs::metadata(dest.join("b.bin")).unwrap().ino(), fs::metadata(dest.join("b.link")).unwrap().ino());
+    assert_eq!(fs::metadata(dest.join("c")).unwrap().mtime(), 1_500_000_000, "folders get their times");
+    // All that could be read is in the partial file, at its place.
+    let (part, whole) = (fs::read(dest.join("a.bin.incomplete")).unwrap(), noise(1, 3 << 20));
+    assert_eq!(part.len(), whole.len());
+    for (i, (_, offset, len)) in a.iter().enumerate() {
+        let r = *offset as usize..(offset + len) as usize;
+        let want = if lost.contains(&i) { vec![0u8; r.len()] } else { whole[r.clone()].to_vec() };
+        assert!(part[r] == want[..], "chunk {i}");
+    }
+
+    // Over an earlier restore: the older a.bin stays, the rest is replaced.
+    fs::write(dest.join("a.bin"), b"an older version").unwrap();
+    fs::write(dest.join("b.bin"), b"to be replaced").unwrap();
+    let o = restore::Options { dest: dest.clone(), strip_prefix: Some(src.clone()), overwrite: true, ..Default::default() };
+    let r = restore_from_drives(&rig, &cat, &src, o, &[("AA0001L8", "D")]);
+    assert_eq!(r.errors.len(), 2, "{:?}", r.errors);
+    assert_eq!(fs::read(dest.join("a.bin")).unwrap(), b"an older version");
+    assert_eq!(fs::read(dest.join("b.bin")).unwrap(), noise(2, 2 << 20));
+    assert_eq!(fs::read_dir(&dest).unwrap().filter(|e| e.as_ref().unwrap().file_name().to_string_lossy().contains("incomplete")).count(), 1, "the partial file is replaced");
+
+    // Verify names each block and what it hits, and checks the rest.
+    let v = verify::verify_volume(&cat, &mut *drive, &vol, &[]).unwrap();
+    assert_eq!((v.errors.len(), v.missing, v.catalogs), (2, 3, 1), "{:?}", v.errors);
+    for (e, b) in v.errors.iter().zip(bad) {
+        assert!(e.contains(&format!("block {b} cannot be read")) && e.contains("hits") && e.contains("a.bin") && !e.contains("b.bin"), "{e}");
+    }
+    assert_eq!(v.files as usize, good.len(), "every entry is checked");
+    // Also when the first block of the session is one of them, and the volume catalog's.
+    let sv = cat.volume_sessions(vol.id).unwrap().remove(0);
+    let catalog = sv.catalog_object.unwrap() as u64;
+    rig.world.set_bad_blocks("AA0001L8", [sv.start_object as u64, catalog]).unwrap();
+    let v = verify::verify_volume(&cat, &mut *drive, &vol, &[]).unwrap();
+    assert!(v.errors.iter().any(|e| e.contains(&format!("block {} cannot be read", sv.start_object))), "{:?}", v.errors);
+    assert!(v.errors.iter().any(|e| e.contains(&format!("catalog at block {catalog} could not be read"))), "{:?}", v.errors);
+    assert!(v.chunks > 20 && v.missing <= 1, "{} chunks, {} missing: {:?}", v.chunks, v.missing, v.errors);
+}
+
+/// A block that comes off the tape with other bytes than were written costs what is in it,
+/// like one that cannot be read.
+#[test]
+fn damaged_block_is_treated_as_unreadable() {
+    let _shared = shared();
+    let rig = Rig::new(256 << 20);
+    let src = rig.root.join("src");
+    damaged_tree(&src);
+    let (cat, vol) = rig.catalog("cat.db", true);
+    let mut drive = rig.drive();
+    backup::backup(&cat, &mut *drive, &vol, &opts(&src), &mut NoProgress).unwrap();
+    rig.world.flush().unwrap();
+    // Turn some bytes in the middle of b.bin's third chunk on the simulated tape.
+    let data = walkdir(&rig.root.join("world")).into_iter().find(|p| p.ends_with("p0.dat")).unwrap();
+    let mut tape = fs::read(&data).unwrap();
+    let needle = noise(2, 2 << 20)[(640 << 10)..(640 << 10) + 64].to_vec();
+    let at = tape.windows(needle.len()).position(|w| w == needle).unwrap();
+    tape[at..at + 8].fill(0xff);
+    fs::write(&data, tape).unwrap();
+
+    let dest = rig.root.join("restored");
+    let r = restore_all(&cat, &mut *drive, &src, &dest, View::default());
+    assert_eq!(differences(&snapshot(&src), &snapshot(&dest)), ["b.bin", "b.bin.incomplete", "b.link"]);
+    assert!(r.errors[0].contains("is damaged: block payload checksum mismatch"), "{:?}", r.errors);
+    let v = verify::verify_volume(&cat, &mut *drive, &vol, &[]).unwrap();
+    assert_eq!((v.errors.len(), v.missing), (1, 1), "{:?}", v.errors);
+    assert!(v.errors[0].contains("is damaged") && v.errors[0].contains("b.bin"), "{:?}", v.errors);
+}
+
+/// Blocks that cannot be read, or hold other bytes than were written, cost a scan what is in
+/// them, not the session, and never the sessions after it.
+#[test]
+fn scan_gets_past_unreadable_blocks() {
+    let _shared = shared();
+    let rig = Rig::new(256 << 20);
+    let (one, two) = (rig.root.join("one"), rig.root.join("two"));
+    damaged_tree(&one);
+    write(&two.join("later.bin"), &noise(9, 1 << 20));
+    let (cat, vol) = rig.catalog("cat.db", true);
+    let mut drive = rig.drive();
+    for (src, job) in [(&one, "one"), (&two, "two")] {
+        session(&cat, &mut *drive, src, job, Level::Full, |_| {});
+    }
+    let svs = cat.volume_sessions(vol.id).unwrap();
+    let (first, catalog, second) = (svs[0].start_object as u64, svs[0].catalog_object.unwrap() as u64, svs[1].start_object as u64);
+    let a = chunk_blocks(&cat, &one.join("a.bin"), 1);
+    let good = snapshot(&one);
+    let n = std::cell::Cell::new(0);
+    // A scan into a new catalog, and what a restore of the first session from it lacks.
+    let scan = |drive: &mut dyn TapeDrive, bad: &[u64]| {
+        n.set(n.get() + 1);
+        rig.world.set_bad_blocks("AA0001L8", bad.iter().copied()).unwrap();
+        let (cat2, vol2) = rig.catalog(&format!("scan{}.db", n.get()), false);
+        let r = scan::scan_volume(&cat2, drive, &vol2, false, &[]).unwrap();
+        rig.world.set_bad_blocks("AA0001L8", []).unwrap();
+        let has = |p: &Path| cat2.lookup_path(p.as_os_str().as_encoded_bytes()).unwrap().is_some();
+        assert!(has(&two.join("later.bin")), "the second session is there: {:?}", r.errors);
+        let dest = rig.root.join(format!("restored{}", n.get()));
+        restore_all(&cat2, drive, &two, &dest, View::default());
+        assert_eq!(snapshot(&dest), snapshot(&two));
+        let lacks = has(&one).then(|| {
+            let dest = rig.root.join(format!("back{}", n.get()));
+            let r = restore_all(&cat2, drive, &one, &dest, View::default());
+            let lacks = differences(&good, &snapshot(&dest));
+            assert_eq!(r.errors.is_empty(), lacks.is_empty(), "what is missing is named: {:?}", r.errors);
+            lacks
+        });
+        let ends: Vec<i64> = cat2.volume_sessions(vol2.id).unwrap().iter().map(|s| s.end_object.unwrap()).collect();
+        (r, lacks, ends)
+    };
+    let whole: Vec<i64> = svs.iter().map(|s| s.end_object.unwrap()).collect();
+
+    let (r, lacks, ends) = scan(&mut *drive, &[]);
+    assert!(r.errors.is_empty() && r.notes.is_empty(), "{:?} {:?}", r.errors, r.notes);
+    assert_eq!((lacks.unwrap(), ends, r.catalogs), (vec![], whole.clone(), 2));
+    // One, and two in a row.
+    let bad = [a[2].0 + 1, a[7].0 + 1, a[7].0 + 2];
+    let (r, lacks, ends) = scan(&mut *drive, &bad);
+    assert_eq!((r.errors.len(), r.added.len(), r.catalogs), (3, 2, 2), "{:?}", r.errors);
+    for (e, b) in r.errors.iter().zip(bad) {
+        assert!(e.contains(&format!("block {b} cannot be read")), "{e}");
+    }
+    assert_eq!(lacks.unwrap(), ["a.bin", "a.link"]);
+    assert_eq!(ends, whole);
+    // The first block says which session it is; the others are not taken for another's.
+    let (r, lacks, _) = scan(&mut *drive, &[first]);
+    assert_eq!((r.errors.len(), r.added.len(), lacks), (1, 1, None), "{:?}", r.errors);
+    assert!(r.errors[0].contains(&format!("block {first} cannot be read")) && r.errors[0].contains("that session is not added"), "{:?}", r.errors);
+    // The volume catalog's: nothing is lost.
+    let (r, lacks, _) = scan(&mut *drive, &[catalog]);
+    assert_eq!((r.errors.len(), r.added.len(), r.catalogs, lacks), (1, 2, 1, Some(vec![])), "{:?}", r.errors);
+    // A long stretch: the session's rest is left, and what came before it is kept.
+    let b = chunk_blocks(&cat, &one.join("b.bin"), 1)[3].0;
+    let (r, lacks, _) = scan(&mut *drive, &(b..b + 25).collect::<Vec<_>>());
+    assert!(r.errors.iter().any(|e| e.contains("16 blocks in a row")) && r.added.len() == 2, "{:?}", r.errors);
+    assert!(!lacks.as_ref().unwrap().contains(&"a.bin".to_string()) && lacks.unwrap().contains(&"b.bin".to_string()));
+    // The filemark after the session: the catalog that follows is not part of it.
+    let (r, lacks, _) = scan(&mut *drive, &[catalog - 1]);
+    assert_eq!((r.errors.len(), r.added.len(), lacks), (1, 2, Some(vec![])), "{:?}", r.errors);
+
+    // The last volume catalog cut short by a crash: the tape ends without a filemark.
+    let last = svs[1].catalog_object.unwrap() as u64;
+    let mut buf = vec![0u8; 8 << 20];
+    drive.locate(Position { partition: 0, object: last }).unwrap();
+    let ReadStatus::Data(len) = drive.read_block(&mut buf).unwrap() else { panic!("no catalog") };
+    drive.locate(Position { partition: 0, object: last }).unwrap();
+    drive.write_block(&buf[..len]).unwrap();
+    let (r, lacks, _) = scan(&mut *drive, &[]);
+    assert_eq!((r.errors.len(), r.added.len(), lacks), (0, 2, Some(vec![])), "{:?}", r.errors);
+
+    // Other bytes in the first block of each session, and in one within the first.
+    rig.world.flush().unwrap();
+    let data = walkdir(&rig.root.join("world")).into_iter().find(|p| p.ends_with("p0.dat")).unwrap();
+    let mut tape = fs::read(&data).unwrap();
+    let needle = noise(2, 2 << 20)[(640 << 10)..(640 << 10) + 64].to_vec();
+    let at = tape.windows(needle.len()).position(|w| w == needle).unwrap();
+    tape[at..at + 8].fill(0xff);
+    fs::write(&data, &tape).unwrap();
+    let (r, lacks, ends) = scan(&mut *drive, &[]);
+    assert_eq!((r.errors.len(), r.added.len(), ends), (1, 2, whole), "{:?}", r.errors);
+    assert!(r.errors[0].contains("is damaged"), "{:?}", r.errors);
+    assert_eq!(lacks.unwrap(), ["b.bin", "b.link"]);
+    let begin = cat.sessions().unwrap().into_iter().find(|s| s.job.as_deref() == Some("one")).unwrap().uuid;
+    let id = uuid::Uuid::parse_str(&begin).unwrap();
+    // (The session's first block is the first with its id in the header, at 32.)
+    let at = tape.windows(8).position(|w| w == &id.as_bytes()[..8]).unwrap() - 32;
+    tape[at + 64 + 30] ^= 0xff;
+    fs::write(&data, &tape).unwrap();
+    let (r, lacks, _) = scan(&mut *drive, &[]);
+    assert_eq!((r.errors.len(), r.added.len(), r.foreign_files, lacks), (1, 1, 0, None), "{:?}", r.errors);
+    assert!(r.errors[0].contains(&format!("block {first} is damaged")) && r.errors[0].contains("that session is not added"), "{:?} {second}", r.errors);
+}
+
+/// What one copy does not give comes from the other: single blocks, a cartridge that is not
+/// there, one that cannot be read at all. A copy asked for by number is the only one used.
+#[test]
+fn unreadable_data_comes_from_another_copy() {
+    let _shared = shared();
+    let (rig, cat, src, _) = two_copies(damaged_tree);
+    let good = snapshot(&src);
+    let both = [("AA0001L8", "D"), ("AA0002L8", "E")];
+    let options = |dir: &str, copy| restore::Options { dest: rig.root.join(dir), strip_prefix: Some(src.clone()), copy, ..Default::default() };
+    let a = chunk_blocks(&cat, &src.join("a.bin"), 1);
+    let small = chunk_blocks(&cat, &src.join("small/30"), 1)[0].0;
+    rig.world.set_bad_blocks("AA0001L8", [a[3].0 + 1, small]).unwrap();
+
+    let r = restore_from_drives(&rig, &cat, &src, options("r1", None), &both);
+    assert!(r.errors.is_empty(), "{:?}", r.errors);
+    assert_eq!(differences(&good, &snapshot(&rig.root.join("r1"))), [""; 0]);
+    assert_eq!(r.warnings.len(), 1, "{:?}", r.warnings);
+    assert!(r.warnings[0].starts_with("AA0001L8: ") && r.warnings[0].contains("restored from AA0002L8"), "{:?}", r.warnings);
+    assert!(r.verified_hashes > 0);
+    // Copy 1 asked for: no other is used.
+    let r = restore_from_drives(&rig, &cat, &src, options("r2", Some(1)), &both);
+    assert!(r.errors.iter().any(|e| e.contains("a.bin.incomplete")), "{:?}", r.errors);
+    assert!(rig.root.join("r2/b.bin").exists() && !rig.root.join("r2/a.bin").exists());
+    // Copy 1 is not there at all.
+    let r = restore_from_drives(&rig, &cat, &src, options("r3", None), &both[1..]);
+    assert!(r.errors.is_empty(), "{:?}", r.errors);
+    assert_eq!(differences(&good, &snapshot(&rig.root.join("r3"))), [""; 0]);
+    assert!(r.warnings[0].contains("it is in no library"), "{:?}", r.warnings);
+
+    // The other copy has faults as well, elsewhere: between them they have it all. Where both
+    // fail, the file is lost and the rest is not.
+    let a2 = chunk_blocks(&cat, &src.join("a.bin"), 2);
+    rig.world.set_bad_blocks("AA0002L8", [a2[9].0 + 1]).unwrap();
+    let r = restore_from_drives(&rig, &cat, &src, options("r4", None), &both);
+    assert!(r.errors.is_empty(), "{:?}", r.errors);
+    assert_eq!(differences(&good, &snapshot(&rig.root.join("r4"))), [""; 0]);
+    rig.world.set_bad_blocks("AA0002L8", [a2[3].0 + 1]).unwrap();
+    let r = restore_from_drives(&rig, &cat, &src, options("r5", None), &both);
+    assert_eq!(differences(&good, &snapshot(&rig.root.join("r5"))), ["a.bin", "a.bin.incomplete", "a.link"]);
+    assert!(r.errors[0].contains("copy 1 on AA0001L8: ") && r.errors[0].contains("copy 2 on AA0002L8: "), "{:?}", r.errors);
+    // The label of copy 1 is unreadable: nothing of that cartridge can be had.
+    rig.world.set_bad_blocks("AA0001L8", [0]).unwrap();
+    rig.world.set_bad_blocks("AA0002L8", []).unwrap();
+    let o = options("r6", None);
+    let plan = restore::plan(&cat, std::slice::from_ref(&src), &o).unwrap();
+    let mut rr = Restorer::new(plan, o).unwrap();
+    assert!(rr.volume("AA0001L8", &mut *rig.drive()).is_err());
+    assert_eq!(rr.other_copies(&cat).unwrap(), ["AA0002L8"]);
+    rr.volume("AA0002L8", &mut rig.world.drive("E").unwrap()).unwrap();
+    assert!(rr.other_copies(&cat).unwrap().is_empty());
+    let r = rr.finish().unwrap();
+    assert!(r.errors.is_empty(), "{:?}", r.errors);
+    assert_eq!(differences(&good, &snapshot(&rig.root.join("r6"))), [""; 0]);
+}
+
+/// A copy from tape to tape does not go on past an unreadable block: a copy with records left
+/// out would look whole.
+#[test]
+fn copy_stops_at_an_unreadable_block() {
+    let _shared = shared();
+    let (rig, cat, [v1, v2]) = pair_rig(&[256 << 20, 256 << 20]);
+    let src = rig.root.join("src");
+    damaged_tree(&src);
+    let mut drive = rig.drive();
+    let rep = backup::backup(&cat, &mut *drive, &v1, &opts(&src), &mut NoProgress).unwrap();
+    let bad = chunk_blocks(&cat, &src.join("b.bin"), 1)[2].0;
+    rig.world.set_bad_blocks("AA0001L8", [bad]).unwrap();
+    let mut dest = rig.world.drive("E").unwrap();
+    let mut source = SimSource { rig: &rig, drive };
+    let mut none = SimSet { rig: &rig, cat: &cat, rest: Default::default(), bay: ADDR_DRIVE + 1 };
+    let copts = backup::copy::CopyOptions { ring: ltoarc_engine::ringbuf::Config::new(4 << 20), read_buffer: 8 << 20, keys: vec![], source_pace: None, match_rate: None };
+    let to = backup::LaneStart { drive: &mut dest, volume: v2, pace: None };
+    let e = backup::copy::copy_session(&cat, rep.session_id, 1, 2, &mut source, to, &copts, &mut none, &mut NoProgress).map(|_| ()).unwrap_err();
+    assert!(format!("{e:#}").contains("AA0001L8 near block") && format!("{e:#}").contains(&format!("block {bad} cannot be read")), "{e:#}");
+    assert!(cat.session_volumes(rep.session_id).unwrap().iter().all(|sv| sv.copy == 1), "no copy 2 is recorded");
+}
+
+/// A file of which the catalog does not know all the data (here: the cartridge with its end
+/// was forgotten) is an error of its own when the restore is planned, not a file with a hole.
+/// Such files are lost until that cartridge is scanned again.
+#[test]
+fn plan_notices_missing_chunks() {
+    let _shared = shared();
+    let rig = set_rig(40 << 20, 2);
+    let src = rig.root.join("src");
+    write(&src.join("first.bin"), &noise(1, 30 << 20));
+    write(&src.join("second.bin"), &noise(2, 25 << 20));
+    write(&src.join("small.txt"), b"on the second cartridge");
+    // Sparse files, one of them a single hole: less data than their size, and all there.
+    fs::File::create(src.join("hole.img")).unwrap().set_len(5 << 20).unwrap();
+    let (cat, vol) = rig.catalog("cat.db", true);
+    let mut drive = rig.drive();
+    let mut set = SimSet { rig: &rig, cat: &cat, rest: ["AA0002L8".to_string()].into(), bay: ADDR_DRIVE };
+    let rep = backup::backup_spanning(&cat, &mut *drive, &vol, &opts(&src), &mut set, &mut NoProgress).unwrap();
+    assert_eq!(rep.volumes.len(), 2);
+    cat.forget_volume(cat.volume("AA0002L8").unwrap().unwrap().id).unwrap();
+    let lost: Vec<String> = files_of(&cat, &src, rep.session_id).into_iter().filter(|(_, f)| f.0 == "lost").map(|(p, _)| p).collect();
+    assert_eq!(lost.len(), 2, "{lost:?}");
+    let ids: Vec<i64> = lost.iter().map(|p| cat.lookup_path(p.as_bytes()).unwrap().unwrap()).collect();
+    assert!(ids.iter().all(|id| cat.latest(*id, View::default()).unwrap().is_none()), "views pass over them");
+    let set = |status: &str| {
+        for id in &ids {
+            let o = cat.latest(*id, View { as_of: None, session: Some(rep.session_id) }).unwrap().unwrap();
+            cat.set_object_status(o.id, status, o.size).unwrap();
+        }
+    };
+    // As catalogs written before files were marked so have it.
+    set("ok");
+    let held: u64 = chunk_blocks(&cat, &src.join("second.bin"), 1).iter().map(|c| c.2).sum();
+    let (cut, gone) = if held > 0 && held < 25 << 20 { ("second.bin", "small.txt") } else { ("first.bin", "small.txt") };
+
+    let o = restore::Options { dest: rig.root.join("restored"), strip_prefix: Some(src.clone()), ..Default::default() };
+    let plan = restore::plan(&cat, std::slice::from_ref(&src), &o).unwrap();
+    let problems = plan.problems();
+    assert!(problems.iter().any(|p| p.contains(cut) && p.contains("only")), "{problems:?}");
+    assert!(problems.iter().any(|p| p.contains(gone) && p.contains("do not hold its data")), "{problems:?}");
+    load_tape(&rig, &mut *drive, "AA0001L8");
+    let r = restore_from_drives(&rig, &cat, &src, o, &[("AA0001L8", "D")]);
+    assert_eq!(r.errors.len(), 2, "{:?}", r.errors);
+    let dest = rig.root.join("restored");
+    assert!(!dest.join(cut).exists() && dest.join(format!("{cut}.incomplete")).exists());
+    assert!(!dest.join(gone).exists() && !dest.join(format!("{gone}.incomplete")).exists());
+    assert_eq!(fs::read(dest.join("first.bin")).unwrap(), noise(1, 30 << 20));
+    assert_eq!(fs::metadata(dest.join("hole.img")).unwrap().len(), 5 << 20);
+
+    set("lost");
+    load_tape(&rig, &mut *drive, "AA0002L8");
+    let r = scan::scan_volume(&cat, &mut *drive, &cat.volume("AA0002L8").unwrap().unwrap(), false, &[]).unwrap();
+    assert!(r.errors.is_empty(), "{:?}", r.errors);
+    assert!(files_of(&cat, &src, rep.session_id).values().all(|f| f.0 == "ok"), "all back");
+}
+
+/// Files stored by reference share a chunk: restoring both reads it once and writes it twice.
+#[test]
+fn files_sharing_a_chunk_restore_together() {
+    let _shared = shared();
+    let rig = Rig::new(256 << 20);
+    let src = rig.root.join("src");
+    write(&src.join("one.bin"), &noise(1, 700_000));
+    let (cat, _) = rig.catalog("cat.db", true);
+    let mut drive = rig.drive();
+    session(&cat, &mut *drive, &src, "j", Level::Full, |_| {});
+    next_second();
+    fs::copy(src.join("one.bin"), src.join("two.bin")).unwrap();
+    let inc = session(&cat, &mut *drive, &src, "j", Level::Incremental, |o| o.dedup = Dedup::All);
+    assert!(inc.stored < 64 << 10, "stored by reference: {}", inc.stored);
+    let dest = rig.root.join("restored");
+    let r = restore_all(&cat, &mut *drive, &src, &dest, View::default());
+    assert!(r.errors.is_empty(), "{:?}", r.errors);
+    assert_eq!(snapshot(&dest), snapshot(&src));
 }
 
 // ---------------------------------------------------------------------------------------
@@ -1555,15 +2564,21 @@ fn stream_source_archives_a_command() {
     let mut drive = rig.drive();
     let mut o = opts(&src);
     o.streams = vec![
-        backup::StreamSource { path: "/.ltoarc/streams/db/dump".into(), command: format!("cat {}", dump.display()) },
+        backup::StreamSource { path: "/.ltoarc/streams/db/dump".into(), command: format!("PASSWORD=secret cat {}", dump.display()) },
         backup::StreamSource { path: "/.ltoarc/streams/db/broken".into(), command: "echo partial; echo oops >&2; exit 3".into() },
     ];
     let rep = backup::backup(&cat, &mut *drive, &vol, &o, &mut NoProgress).unwrap();
     assert!(rep.warnings.iter().any(|w| w.contains("broken") && w.contains("oops")), "{:?}", rep.warnings);
+    assert_eq!(rep.unread, [PathBuf::from("/.ltoarc/streams/db/broken")]);
     let id = cat.lookup_path(b"/.ltoarc/streams/db/dump").unwrap().unwrap();
     let obj = cat.latest(id, View::default()).unwrap().unwrap();
     assert_eq!((obj.size, obj.status.as_str()), (3 << 20, "ok"));
-    let broken = cat.latest(cat.lookup_path(b"/.ltoarc/streams/db/broken").unwrap().unwrap(), View::default()).unwrap().unwrap();
+    let kept = String::from_utf8_lossy(obj.xattrs.as_deref().unwrap_or_default()).into_owned();
+    assert!(kept.contains("user.ltoarc.stream") && kept.contains("cat") && !kept.contains("secret"), "{kept}");
+    // It shows in the view of its session only: there is no version that has its data.
+    let id = cat.lookup_path(b"/.ltoarc/streams/db/broken").unwrap().unwrap();
+    assert!(cat.latest(id, View::default()).unwrap().is_none());
+    let broken = cat.latest(id, View { as_of: None, session: Some(rep.session_id) }).unwrap().unwrap();
     assert_eq!(broken.status, "unreadable");
     let dest = rig.root.join("restored");
     let ro = restore::Options { dest: dest.clone(), strip_prefix: Some("/.ltoarc/streams/db".into()), ..Default::default() };
@@ -1580,6 +2595,105 @@ fn stream_source_archives_a_command() {
     scan::scan_volume(&cat2, &mut *drive, &vol2, false, &[]).unwrap();
     let o2 = cat2.latest(cat2.lookup_path(b"/.ltoarc/streams/db/dump").unwrap().unwrap(), View::default()).unwrap().unwrap();
     assert_eq!(o2.size, 3 << 20);
+}
+
+/// A file that cannot be read in one run keeps its last good version: views show that one, a
+/// restore says so, and the next run reads the file again. The version without data, asked
+/// for by its session, is an error that leaves the destination alone.
+#[test]
+fn unreadable_file_keeps_its_last_good_version() {
+    let _shared = shared();
+    if unsafe { libc::geteuid() } == 0 {
+        eprintln!("skipping: root reads files of any mode");
+        return;
+    }
+    let rig = Rig::new(256 << 20);
+    let src = rig.root.join("src");
+    write(&src.join("docs/plan.txt"), b"version 1");
+    write(&src.join("other.txt"), b"other 1");
+    let (cat, _) = rig.catalog("cat.db", true);
+    let mut drive = rig.drive();
+    let full = session(&cat, &mut *drive, &src, "j", Level::Full, |_| {});
+    next_second();
+    let lock = |name: &str, mode| fs::set_permissions(src.join(name), fs::Permissions::from_mode(mode)).unwrap();
+    write(&src.join("docs/plan.txt"), b"version 2, longer");
+    write(&src.join("docs/new.txt"), b"never read");
+    write(&src.join("other.txt"), b"other 2");
+    lock("docs/plan.txt", 0o000);
+    lock("docs/new.txt", 0o000);
+    let inc = session(&cat, &mut *drive, &src, "j", Level::Incremental, |_| {});
+    assert!(inc.warnings.iter().any(|w| w.contains("plan.txt")), "{:?}", inc.warnings);
+
+    let id = |name: &str| cat.lookup_path(src.join(name).as_os_str().as_encoded_bytes()).unwrap().unwrap();
+    let own = View { as_of: None, session: Some(inc.session_id) };
+    assert_eq!(cat.latest(id("docs/plan.txt"), own).unwrap().unwrap().status, "unreadable");
+    assert_eq!(cat.latest(id("docs/plan.txt"), View::default()).unwrap().unwrap().session_id, full.session_id);
+
+    // The whole tree: the older version with a warning that names both, and an error for the
+    // file no session could read.
+    let dest = rig.root.join("restored");
+    let r = restore_all(&cat, &mut *drive, &src, &dest, View::default());
+    assert_eq!(fs::read(dest.join("docs/plan.txt")).unwrap(), b"version 1");
+    assert_eq!(fs::read(dest.join("other.txt")).unwrap(), b"other 2");
+    assert!(!dest.join("docs/new.txt").exists());
+    let (bad, good) = (&inc.session_uuid.to_string()[..8], &full.session_uuid.to_string()[..8]);
+    assert_eq!(r.warnings.len(), 1, "{:?}", r.warnings);
+    assert!(r.warnings[0].contains("docs/plan.txt") && r.warnings[0].contains("could not be read"), "{:?}", r.warnings);
+    assert!(r.warnings[0].find(bad).unwrap() < r.warnings[0].find(good).unwrap(), "{:?}", r.warnings);
+    assert_eq!(r.errors.len(), 1, "{:?}", r.errors);
+    assert!(r.errors[0].contains("docs/new.txt") && r.errors[0].contains("no other version"), "{:?}", r.errors);
+    // From before that session there is nothing to say.
+    let r = restore_all(&cat, &mut *drive, &src, &rig.root.join("before"), View { as_of: Some(started(&cat, &full)), session: None });
+    assert!(r.errors.is_empty() && r.warnings.is_empty(), "{:?} {:?}", r.errors, r.warnings);
+    // Only the file never read selected: an error of its own, not a plan that fails.
+    let one = |name: &str, view, dest: &Path| {
+        let o = restore::Options { dest: dest.to_path_buf(), strip_prefix: Some(src.clone()), overwrite: true, view, ..Default::default() };
+        let plan = restore::plan(&cat, &[src.join(name)], &o).unwrap();
+        assert!(plan.volumes.is_empty());
+        Restorer::new(plan, o).unwrap().finish().unwrap()
+    };
+    let r = one("docs/new.txt", View::default(), &rig.root.join("one"));
+    assert_eq!((r.errors.len(), r.files), (1, 0), "{:?}", r.errors);
+
+    // Asked for by its session, that version fails and what is at its destination stays.
+    let r = one("docs", own, &dest);
+    assert_eq!(r.errors.len(), 2, "{:?}", r.errors);
+    assert!(r.errors.iter().all(|e| e.contains("this version could not be read")), "{:?}", r.errors);
+    assert_eq!(fs::read(dest.join("docs/plan.txt")).unwrap(), b"version 1");
+    assert!(!dest.join("docs/new.txt").exists());
+
+    // Readable again and otherwise untouched, both are read by the next incremental session.
+    lock("docs/plan.txt", 0o644);
+    lock("docs/new.txt", 0o644);
+    next_second();
+    let again = session(&cat, &mut *drive, &src, "j", Level::Incremental, |_| {});
+    assert_eq!(again.files, 2);
+    let r = restore_all(&cat, &mut *drive, &src, &rig.root.join("after"), View::default());
+    assert!(r.errors.is_empty() && r.warnings.is_empty(), "{:?} {:?}", r.errors, r.warnings);
+    assert_eq!(snapshot(&rig.root.join("after")), snapshot(&src));
+}
+
+/// An incremental session compares with the newest version recorded, data or not: a file
+/// marked unreadable is read again although nothing about it changed.
+#[test]
+fn incremental_reads_again_what_was_never_held() {
+    let _shared = shared();
+    let rig = Rig::new(256 << 20);
+    let src = rig.root.join("src");
+    for name in ["a", "b", "c", "d", "e"] {
+        write(&src.join(name), &noise(name.as_bytes()[0] as u64, 5000));
+    }
+    let (cat, _) = rig.catalog("cat.db", true);
+    let mut drive = rig.drive();
+    let full = session(&cat, &mut *drive, &src, "j", Level::Full, |_| {});
+    for (name, status) in [("a", "unreadable"), ("b", "truncated"), ("c", "lost"), ("d", "unresolved")] {
+        let id = cat.lookup_path(src.join(name).as_os_str().as_encoded_bytes()).unwrap().unwrap();
+        let o = cat.latest(id, View { as_of: None, session: Some(full.session_id) }).unwrap().unwrap();
+        cat.set_object_status(o.id, status, o.size).unwrap();
+    }
+    next_second();
+    let inc = session(&cat, &mut *drive, &src, "j", Level::Incremental, |_| {});
+    assert_eq!(inc.files, 4, "all but e");
 }
 
 /// Appending finds which cartridge is loaded, and its block size, from the end of its last

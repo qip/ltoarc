@@ -95,6 +95,14 @@ pub fn copy_session(
     if parts.is_empty() {
         bail!("session {} has no copy {from_copy}", session.uuid);
     }
+    // Cartridges overwritten or forgotten since: another copy may have what was on them. If
+    // none has, what is left is all there is to copy.
+    let whole = cat.whole_copy(session_id, from_copy)?;
+    let gap = !cat.all_parts(session_id, from_copy)?;
+    if gap && !whole {
+        bail!("copy {from_copy} of session {} lacks a cartridge (overwritten or forgotten); copy another one", session.uuid);
+    }
+    let lacking = gap || cat.lost_data(session_id)?;
     let wrapped = session.encryption.as_deref().map(crypt::from_json).transpose()?;
     let (dek, kek) = match &wrapped {
         Some(w) => {
@@ -116,6 +124,9 @@ pub fn copy_session(
     let drives: Vec<SharedDrive> = vec![Mutex::new(ringbuf::DriveSlot::new(dest.drive))];
     let stop = AtomicBool::new(false);
     let mut report = CopyReport { session_uuid: session.uuid.clone(), copy: to_copy, ..Default::default() };
+    if lacking {
+        report.warnings.push(format!("session {}: part of it was on a cartridge overwritten or forgotten since; the new copy has what is left", session.uuid));
+    }
     let placeholder = SessionBegin {
         session: uuid,
         volume: Uuid::nil(),
@@ -165,6 +176,7 @@ pub fn copy_session(
         full: false,
         truncated: false,
         copying: true,
+        renumbered: None,
         sealer: None,
         dir_ids: HashMap::new(),
         writeback: Vec::new(),
@@ -179,7 +191,7 @@ pub fn copy_session(
         ahead_meta: VecDeque::new(),
         ahead_large: VecDeque::new(),
     };
-    cat.begin()?;
+    let staging = cat.stage()?;
     let result = std::thread::scope(|s| -> Result<WriterStats> {
         let writer = s.spawn(|| ring.write_to(&drives[0]));
         let run = (|| -> Result<()> {
@@ -188,6 +200,7 @@ pub fn copy_session(
             // one whose chunks are being copied.
             let mut files: HashMap<u64, (u16, Vec<u8>)> = HashMap::new();
             let mut open: Option<u64> = None;
+            let mut ended = false;
             for part in &parts {
                 let vol = cat.volume_by_id(part.volume_id)?.ok_or_else(|| anyhow!("volume {} missing", part.volume_id))?;
                 let drive = source.load(&vol)?;
@@ -208,8 +221,8 @@ pub fn copy_session(
                             let rec = match rd.next_record() {
                                 Ok(Some(r)) => r,
                                 Ok(None) => break,
-                                // A recovered session ends where the crash cut it.
-                                Err(_) if rd.ended() && session.status != "complete" => break,
+                                // A recovered session, or copy of one, ends where the crash cut it.
+                                Err(_) if rd.ended() && (session.status != "complete" || !whole) => break,
                                 Err(e) => bail!("{} near block {:?}: {e}", vol.barcode, rd.position()),
                             };
                             let (rt, rf) = (rec.header.rtype, rec.header.flags);
@@ -227,7 +240,7 @@ pub fn copy_session(
                                 }
                                 // The destination has cartridge boundaries of its own.
                                 rtype::VOLUME_END => continue,
-                                rtype::FILE if rf & flags::CONTINUED != 0 => continue,
+                                rtype::SESSION_END => ended = true,
                                 _ => {}
                             }
                             if !started {
@@ -238,6 +251,11 @@ pub fn copy_session(
                             match rt {
                                 rtype::FILE => {
                                     let m: FileMeta = from_cbor(&plain)?;
+                                    // (A file cut at a cartridge boundary goes on; one whose
+                                    // start is lost has its record only here.)
+                                    if rf & flags::CONTINUED != 0 && files.contains_key(&m.id) {
+                                        continue;
+                                    }
                                     if m.kind == FileKind::File {
                                         files.insert(m.id, (rf, rec.body.clone()));
                                     }
@@ -292,6 +310,9 @@ pub fn copy_session(
             if !started {
                 bail!("no session stream found for session {}", session.uuid);
             }
+            if !ended && session.status == "complete" && !lacking {
+                bail!("copy {from_copy} of session {} ends before the session does (making it was interrupted); copy another one", session.uuid);
+            }
             seq.end_volume(0, &session.status, false)
         })();
         ring.close();
@@ -299,19 +320,12 @@ pub fn copy_session(
         run?;
         wr
     });
-    match result {
-        Ok(mut w) => {
-            w.drive = seq.lanes[0].motion;
-            report.writer = w;
-            report.volumes = std::mem::take(&mut seq.report.volumes);
-            report.warnings = std::mem::take(&mut seq.report.warnings);
-            Ok(report)
-        }
-        Err(e) => {
-            if cat.in_transaction() {
-                let _ = cat.rollback();
-            }
-            Err(e)
-        }
-    }
+    drop(staging);
+    let mut w = result?;
+    w.drive = seq.lanes[0].motion;
+    report.writer = w;
+    report.copy = seq.recorded_copy(0);
+    report.volumes = std::mem::take(&mut seq.report.volumes);
+    report.warnings.append(&mut seq.report.warnings);
+    Ok(report)
 }

@@ -146,8 +146,9 @@ pub fn resumable(cat: &Catalog, job: Option<&str>, archived_sources: &[PathBuf])
 
 /// What a session of `job` at `level` compares against, and the level it is recorded with:
 /// with `resume`, the partial session it continues (an incremental session after it); an
-/// incremental or differential one without any full session of the job becomes full.
-pub fn previous_for(cat: &Catalog, job: Option<&str>, level: Level, resume: bool, archived_sources: &[PathBuf]) -> Result<(Previous, Level)> {
+/// incremental or differential one without any full session of the job becomes full. What only
+/// the cartridges of `gone` hold (volume ids: the session may rewrite them) does not count.
+pub fn previous_for(cat: &Catalog, job: Option<&str>, level: Level, resume: bool, archived_sources: &[PathBuf], gone: &[i64]) -> Result<(Previous, Level)> {
     if resume {
         let Some(partial) = resumable(cat, job, archived_sources)? else {
             bail!(
@@ -155,12 +156,24 @@ pub fn previous_for(cat: &Catalog, job: Option<&str>, level: Level, resume: bool
                 job.map_or_else(|| "these sources".to_string(), |j| format!("job {j}"))
             );
         };
+        if only_on(cat, partial.id, gone)? {
+            bail!("the session to resume, {}, is only on cartridges that would be overwritten", &partial.uuid[..8.min(partial.uuid.len())]);
+        }
         let level = if level == Level::Append { Level::Append } else { Level::Incremental };
-        return Ok((Previous::continuing(cat, &partial)?, level));
+        return Ok((Previous::continuing(cat, &partial, gone)?, level));
     }
-    let prev = Previous::load(cat, job, level)?;
+    let prev = Previous::load(cat, job, level, gone)?;
     let level = if prev.no_full { Level::Full } else { level };
     Ok((prev, level))
+}
+
+/// Whether every part of a session is on cartridges of `gone`.
+fn only_on(cat: &Catalog, session: i64, gone: &[i64]) -> Result<bool> {
+    if gone.is_empty() {
+        return Ok(false);
+    }
+    let parts = cat.session_volumes(session)?;
+    Ok(!parts.is_empty() && parts.iter().all(|sv| gone.contains(&sv.volume_id)))
 }
 
 /// What a path found now amounts to.
@@ -180,6 +193,11 @@ pub struct Previous {
     pub sessions: Vec<i64>,
     /// An incremental or differential session asked for when the job has no full one yet.
     pub no_full: bool,
+    /// Sessions of the job left out, as only cartridges about to be rewritten hold them.
+    pub left_out: usize,
+    /// Files of the sessions compared against whose data is lost, or about to be: they are
+    /// saved again.
+    pub lost: usize,
     entries: Vec<(Vec<u8>, Prev)>,
     index: HashMap<Vec<u8>, usize>,
     seen: Vec<bool>,
@@ -189,47 +207,64 @@ pub struct Previous {
 
 impl Previous {
     /// The state of `job` that a session of `level` compares against.
-    pub fn load(cat: &Catalog, job: Option<&str>, level: Level) -> Result<Previous> {
+    pub fn load(cat: &Catalog, job: Option<&str>, level: Level, gone: &[i64]) -> Result<Previous> {
         let Some(job) = job else {
             if level != Level::Full {
                 bail!("a {} session needs --job: it compares against the job's earlier sessions", level.as_str());
             }
             return Ok(Previous::default());
         };
-        let sessions = cat.job_sessions(job)?;
+        let mut sessions = Vec::new();
+        let mut left_out = 0;
+        for s in cat.job_sessions(job)? {
+            if only_on(cat, s.id, gone)? {
+                left_out += 1;
+            } else {
+                sessions.push(s);
+            }
+        }
         let last_full = sessions.iter().rposition(|s| s.level == "full");
         let chain: Vec<&SessionRow> = match (level, last_full) {
             (Level::Full, _) => Vec::new(),
             (Level::Incremental | Level::Differential, None) => {
-                return Ok(Previous { no_full: true, ..Default::default() });
+                return Ok(Previous { no_full: true, left_out, ..Default::default() });
             }
             (Level::Incremental, Some(f)) => sessions[f..].iter().collect(),
             (Level::Differential, Some(f)) => vec![&sessions[f]],
             (Level::Append, _) => sessions.iter().collect(),
         };
-        Self::from_chain(cat, &chain)
+        Ok(Previous { left_out, ..Self::from_chain(cat, &chain, gone)? })
     }
 
     /// The state to continue `partial` from (`--resume`): that session with the ones it
     /// builds on (back to their full session), so what it holds complete is not saved again.
-    pub fn continuing(cat: &Catalog, partial: &SessionRow) -> Result<Previous> {
+    pub fn continuing(cat: &Catalog, partial: &SessionRow, gone: &[i64]) -> Result<Previous> {
         let mut chain = vec![partial.clone()];
         while let Some(parent) = chain.last().and_then(|s| (s.level != "full").then_some(s.parent_id).flatten()) {
-            match cat.session(&parent.to_string())? {
-                Some(p) if p.expired_at.is_none() => chain.push(p),
+            match cat.session_by_id(parent)? {
+                Some(p) if p.expired_at.is_none() && !only_on(cat, p.id, gone)? => chain.push(p),
                 _ => break,
             }
         }
         chain.reverse();
-        Self::from_chain(cat, &chain.iter().collect::<Vec<_>>())
+        Self::from_chain(cat, &chain.iter().collect::<Vec<_>>(), gone)
     }
 
-    fn from_chain(cat: &Catalog, chain: &[&SessionRow]) -> Result<Previous> {
+    fn from_chain(cat: &Catalog, chain: &[&SessionRow], gone: &[i64]) -> Result<Previous> {
         let ids: Vec<i64> = chain.iter().map(|s| s.id).collect();
         let uuids: HashMap<i64, Uuid> = chain.iter().filter_map(|s| Some((s.id, s.uuid.parse().ok()?))).collect();
         let mut hashes = cat.session_hashes(&ids)?;
+        // What has lost its data has to be saved again.
+        let mut unheld = std::collections::HashSet::new();
+        for id in &ids {
+            unheld.extend(cat.unheld_files(*id, gone)?);
+        }
         let mut prev = Previous { base: chain.last().map(|s| (*s).clone()), sessions: ids.clone(), ..Default::default() };
-        for (path, object) in cat.state_of(&ids)? {
+        for (path, mut object) in cat.state_of(&ids)? {
+            if object.status == "ok" && unheld.contains(&object.id) {
+                object.status = "lost".into();
+            }
+            prev.lost += usize::from(object.status == "lost");
             let i = prev.entries.len();
             if object.kind == "file" && object.status == "ok" {
                 prev.by_size.entry(object.size).or_default().push(i);
@@ -257,7 +292,8 @@ impl Previous {
         self.seen[i] = true;
         let p = &self.entries[i].1;
         let o = &p.object;
-        if o.kind == "whiteout" {
+        // What no cartridge holds counts as never archived, for an append-only job too.
+        if o.kind == "whiteout" || o.not_held().is_some() {
             return Found::New;
         }
         let kind = meta::kind_of(md);

@@ -7,11 +7,13 @@ mod ctx;
 mod fit;
 mod daemon;
 mod hold;
+mod http;
 mod hw;
 mod jobs;
 mod lease;
 mod mount;
 mod notify;
+mod outcome;
 mod sim;
 mod stats;
 mod table;
@@ -22,9 +24,11 @@ mod web;
 use std::path::PathBuf;
 
 use clap::{Parser, Subcommand};
+use outcome::Incomplete;
 
 #[derive(Parser)]
 #[command(name = "ltoarc", version, about = "Tape-native LTO archiver")]
+#[command(after_help = "Exit codes: 0 done, 1 failed, 2 wrong usage, 3 incomplete (backup, copy, tape scan, job run: finished, but something is missing; the last line says what)")]
 struct Cli {
     /// Catalog database (default: $LTOARC_CATALOG or ~/.local/share/ltoarc/catalog.db).
     #[arg(long, global = true)]
@@ -112,11 +116,11 @@ enum Cmd {
     /// Delete source files of an append-only job that are archived unchanged with enough
     /// verified copies (dash cams, camera cards). Lists them unless --yes.
     Prune(archive::PruneArgs),
-    /// Mount the archive read-only (FUSE). Offline: metadata and xattrs from the catalog, file
-    /// contents read as zeros. Runs until unmounted with `fusermount3 -u DIR`.
+    /// Mount the archive read-only (FUSE). Offline: metadata and xattrs from the catalog,
+    /// reading a file fails. Runs until unmounted with `fusermount3 -u DIR`.
     Mount {
         dir: PathBuf,
-        /// Serve from the catalog only: file contents read as zeros (the default).
+        /// Serve from the catalog only: reading a file fails with EIO (the default).
         #[arg(long, default_value_t = true)]
         offline: bool,
         /// Read file contents from tape on demand (loading cartridges as needed).
@@ -129,8 +133,16 @@ enum Cmd {
         /// loading and positioning a cartridge can take minutes).
         #[arg(long, default_value = "30m")]
         timeout: String,
-        /// Reads fail with EIO instead of returning zeros (offline).
-        #[arg(long)]
+        /// Online: data that no copy gave is tried again when it is read this long after
+        /// (default 1m); reads before that fail at once.
+        #[arg(long, default_value = "1m")]
+        retry: String,
+        /// Offline: file contents read as zeros instead of failing. A copy made from such a
+        /// mount looks right and holds nothing.
+        #[arg(long, conflicts_with = "online")]
+        zeros: bool,
+        /// The default now; still accepted.
+        #[arg(long, hide = true, conflicts_with = "zeros")]
         eio: bool,
         #[command(flatten)]
         view: archive::ViewArgs,
@@ -260,6 +272,10 @@ fn main() {
         Cli::parse()
     };
     if let Err(e) = run(cli) {
+        if let Some(missing) = e.downcast_ref::<Incomplete>() {
+            eprintln!("incomplete: {missing}");
+            std::process::exit(outcome::INCOMPLETE);
+        }
         eprintln!("error: {e:#}");
         std::process::exit(1);
     }
@@ -360,18 +376,18 @@ fn run(cli: Cli) -> anyhow::Result<()> {
             &archive::CalibrateArgs { tape, drive, size, seconds, source, via_st, sweep, sweep_step, sweep_low, yes },
         ),
         Cmd::Bench { sources, size, seconds, list } => archive::bench(&ctx, &sources, &size, seconds, list),
-        Cmd::Mount { dir, online: true, cache, timeout, eio, view, .. } => {
-            let opts = ltoarc_fs::Options { view: view.view(&ctx)?, eio };
+        Cmd::Mount { dir, online: true, cache, timeout, retry, view, .. } => {
+            let opts = ltoarc_fs::Options { view: view.view(&ctx)?, zeros: false };
             let cat = ltoarc_catalog::Catalog::open(&ctx.catalog_path)?;
-            let fetcher = mount::Fetcher::new(sim::parse_size(&cache)?, archive::parse_duration(&timeout)?);
+            let fetcher = mount::Fetcher::new(sim::parse_size(&cache)?, archive::parse_duration(&timeout)?, archive::parse_duration(&retry)?);
             let session = ltoarc_fs::spawn_online(cat, &dir, opts, fetcher.clone())?;
             eprintln!("serving {} at {} (online: file contents from tape; unmount with `fusermount3 -u {}`)", ctx.catalog_path.display(), dir.display(), dir.display());
             mount::serve(&ctx, &fetcher, ltoarc_engine::restore::default_read_buffer(), &|| session.guard.is_finished())?;
             session.join()?;
             Ok(())
         }
-        Cmd::Mount { dir, eio, view, .. } => {
-            let opts = ltoarc_fs::Options { view: view.view(&ctx)?, eio };
+        Cmd::Mount { dir, zeros, view, .. } => {
+            let opts = ltoarc_fs::Options { view: view.view(&ctx)?, zeros };
             let cat = ltoarc_catalog::Catalog::open(&ctx.catalog_path)?;
             eprintln!("serving {} at {} (offline; unmount with `fusermount3 -u {}`)", ctx.catalog_path.display(), dir.display(), dir.display());
             ltoarc_fs::mount(cat, &dir, opts)?;
@@ -381,16 +397,17 @@ fn run(cli: Cli) -> anyhow::Result<()> {
 }
 
 /// When a command that loads cartridges has done its work, put them back in their slots
-/// (unless asked to keep them loaded). After a failure they stay, for a look or `tape recover`.
+/// (unless asked to keep them loaded), also when it ended incomplete. After a failure they
+/// stay, for a look or `tape recover`.
 fn put_back_unless(ctx: &ctx::Ctx, keep_loaded: bool, done: anyhow::Result<()>) -> anyhow::Result<()> {
-    if done.is_ok() && !keep_loaded {
+    if done.as_ref().err().is_none_or(|e| e.is::<Incomplete>()) && !keep_loaded {
         tape::put_back_all(ctx);
     }
     done
 }
 
 /// `mount -t ltoarc CATALOG DIR -o opt,...` runs `mount.ltoarc CATALOG DIR -o opt,...`.
-/// Options: offline, online, cache=SIZE, eio, as_of=TIME, session=ID, catalog=PATH. CATALOG may be "ltoarc" or
+/// Options: offline, online, cache=SIZE, zeros, as_of=TIME, session=ID, catalog=PATH. CATALOG may be "ltoarc" or
 /// "none" for the default catalog. Starts `ltoarc mount` detached and waits for the mount.
 fn mount_helper() -> anyhow::Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -422,8 +439,8 @@ fn mount_helper() -> anyhow::Result<()> {
             Some(("catalog", v)) => {
                 cmd.arg("--catalog").arg(v);
             }
-            None if o == "eio" => {
-                cmd.arg("--eio");
+            None if o == "zeros" => {
+                cmd.arg("--zeros");
             }
             None if o == "online" => {
                 cmd.arg("--online");
@@ -431,7 +448,7 @@ fn mount_helper() -> anyhow::Result<()> {
             Some(("cache", v)) => {
                 cmd.arg("--cache").arg(v);
             }
-            _ => {} // offline, ro, defaults, etc.
+            _ => {} // offline, eio, ro, defaults, etc.
         }
     }
     use std::os::unix::process::CommandExt;

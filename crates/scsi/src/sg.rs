@@ -99,6 +99,46 @@ impl SgDevice {
     }
 }
 
+/// Commands that may be sent twice: what they do is the same the second time. They are also the
+/// ones that take minutes.
+fn repeatable(cdb: &[u8]) -> bool {
+    // REWIND, INITIALIZE ELEMENT STATUS, ERASE, LOAD/UNLOAD, LOCATE(10), LOCATE(16),
+    // READ ELEMENT STATUS
+    matches!(cdb.first(), Some(0x01 | 0x07 | 0x19 | 0x1b | 0x2b | 0x92 | 0xb8))
+}
+
+/// While alive, this thread takes no signals (other than those for its own faults); they are
+/// delivered when it is dropped.
+///
+/// The kernel waits for an SG_IO command such that a signal ends the wait. When its handler
+/// returns, as it does while a stop is deferred, the ioctl starts over, and the drive or robot
+/// gets the command a second time: a block written twice, a cartridge moved twice.
+struct SignalsHeld(libc::sigset_t);
+
+impl SignalsHeld {
+    fn new() -> SignalsHeld {
+        // SAFETY: the sets are initialised by sigfillset and pthread_sigmask before use.
+        unsafe {
+            let (mut all, mut old): (libc::sigset_t, libc::sigset_t) = (std::mem::zeroed(), std::mem::zeroed());
+            libc::sigfillset(&mut all);
+            for fault in [libc::SIGSEGV, libc::SIGBUS, libc::SIGFPE, libc::SIGILL, libc::SIGABRT, libc::SIGTRAP] {
+                libc::sigdelset(&mut all, fault);
+            }
+            libc::pthread_sigmask(libc::SIG_SETMASK, &all, &mut old);
+            SignalsHeld(old)
+        }
+    }
+}
+
+impl Drop for SignalsHeld {
+    fn drop(&mut self) {
+        // SAFETY: the mask is the one this thread had.
+        unsafe {
+            libc::pthread_sigmask(libc::SIG_SETMASK, &self.0, std::ptr::null_mut());
+        }
+    }
+}
+
 impl Transport for SgDevice {
     fn exec(&self, cdb: &[u8], data: DataDir<'_>, timeout: Duration) -> Result<Completion> {
         let mut sense = [0u8; SENSE_LEN];
@@ -131,13 +171,13 @@ impl Transport for SgDevice {
             duration: 0,
             info: 0,
         };
+        let held = (!repeatable(cdb)).then(SignalsHeld::new);
         // SAFETY: hdr points at live buffers (cdb, data, sense) for the duration of the call.
         let rc = unsafe { libc::ioctl(self.file.as_raw_fd(), SG_IO as _, &mut hdr as *mut SgIoHdr) };
-        if rc < 0 {
-            return Err(Error::Io {
-                path: self.path.display().to_string(),
-                source: std::io::Error::last_os_error(),
-            });
+        let failed = (rc < 0).then(std::io::Error::last_os_error);
+        drop(held);
+        if let Some(source) = failed {
+            return Err(Error::Io { path: self.path.display().to_string(), source });
         }
         if hdr.host_status != 0 {
             return Err(Error::Transport { host: hdr.host_status, driver: hdr.driver_status });
@@ -157,5 +197,38 @@ impl Transport for SgDevice {
             },
             other => Err(Error::Status(other)),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    #[test]
+    fn signals_wait_for_a_command() {
+        static GOT: AtomicU32 = AtomicU32::new(0);
+        extern "C" fn count(_: libc::c_int) {
+            GOT.fetch_add(1, Ordering::SeqCst);
+        }
+        // SAFETY: the handler only counts; raise signals this thread alone.
+        unsafe {
+            libc::signal(libc::SIGUSR1, count as extern "C" fn(libc::c_int) as libc::sighandler_t);
+            let held = SignalsHeld::new();
+            libc::raise(libc::SIGUSR1);
+            assert_eq!(GOT.load(Ordering::SeqCst), 0, "it waits");
+            drop(held);
+            assert_eq!(GOT.load(Ordering::SeqCst), 1, "it is not lost");
+            libc::raise(libc::SIGUSR1);
+            assert_eq!(GOT.load(Ordering::SeqCst), 2, "later ones are taken at once");
+        }
+    }
+
+    #[test]
+    fn only_harmless_commands_may_repeat() {
+        for once in [0xa5, 0xa6, 0x08, 0x0a, 0x10, 0x80, 0x11, 0x91, 0x04, 0x15, 0x55, 0x8d, 0x4d, 0x03, 0x00] {
+            assert!(!repeatable(&[once, 0, 0, 0, 0, 0]), "{once:#x}");
+        }
+        assert!(repeatable(&[0x01, 0, 0, 0, 0, 0]) && !repeatable(&[]));
     }
 }
